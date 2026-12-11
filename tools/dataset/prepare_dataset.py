@@ -48,6 +48,8 @@ import pandas as pd
 from _common import (
     REPO_ROOT,
     SNAPSHOT_ID,
+    enforce_private_file,
+    ensure_private_dir,
     get_git_sha,
     read_manifest_checksum,
     sha256_file,
@@ -194,8 +196,9 @@ def main():
         # the exact committed checksum — never rewrite the manifest here.
         processed, _dropped_price = build_processed(raw)
         tmp_path = PROCESSED_PAYLOAD.with_suffix(".tmp")
-        PROCESSED_PAYLOAD.parent.mkdir(parents=True, exist_ok=True)
+        ensure_private_dir(PROCESSED_PAYLOAD.parent)
         processed.to_csv(tmp_path, index=False, lineterminator="\n")
+        enforce_private_file(tmp_path)
         actual = sha256_file(tmp_path)
         recorded = read_manifest_checksum(MANIFEST_PATH)
         if actual != recorded:
@@ -218,8 +221,9 @@ def main():
     # action == "create": no manifest exists on disk or in Git HEAD.
     processed, dropped_price = build_processed(raw)
 
-    PROCESSED_PAYLOAD.parent.mkdir(parents=True, exist_ok=True)
+    ensure_private_dir(PROCESSED_PAYLOAD.parent)
     processed.to_csv(PROCESSED_PAYLOAD, index=False, lineterminator="\n")
+    enforce_private_file(PROCESSED_PAYLOAD)
 
     checksum = sha256_file(PROCESSED_PAYLOAD)
     processed_at = datetime.now(timezone.utc)

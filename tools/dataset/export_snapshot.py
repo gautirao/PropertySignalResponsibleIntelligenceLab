@@ -31,6 +31,8 @@ import psycopg2
 from _common import (
     REPO_ROOT,
     SNAPSHOT_ID,
+    enforce_private_file,
+    ensure_private_dir,
     get_git_sha,
     load_dotenv_keys,
     read_manifest_checksum,
@@ -229,11 +231,13 @@ def run_extraction():
 
 
 def write_payload_csv(path: Path, columns, rows) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "w", newline="") as f:
+    ensure_private_dir(path.parent)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", newline="") as f:
         writer = csv.writer(f)
         writer.writerow(columns)
         writer.writerows(rows)
+    enforce_private_file(path)
 
 
 def main():

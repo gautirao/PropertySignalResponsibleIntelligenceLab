@@ -381,9 +381,12 @@ class TestEncryptedArchive(unittest.TestCase):
             with contextlib.redirect_stdout(io.StringIO()):
                 archive_snapshot.store_raw_snapshot("snap-1", manifest, payload, archive_dir, raw_key)
 
-            # Restore to fresh path
+            # Restore to fresh path and verify owner-only permissions on POSIX
             archive_snapshot.restore_raw_snapshot("snap-1", manifest, restored, archive_dir, raw_key)
             self.assertEqual(restored.read_bytes(), payload.read_bytes())
+            if os.name == "posix":
+                self.assertEqual(os.stat(restored.parent).st_mode & 0o077, 0)
+                self.assertEqual(os.stat(restored).st_mode & 0o077, 0)
 
             # Wrong AAD (mismatched snapshot_id) fails authentication
             with self.assertRaises(SystemExit):
@@ -516,6 +519,9 @@ class TestExporterOfflineStates(unittest.TestCase):
             mock_extract.assert_not_called()
             self.assertTrue(payload.exists())
             self.assertEqual(_common.sha256_file(payload), expected_sha)
+            if os.name == "posix":
+                self.assertEqual(os.stat(payload.parent).st_mode & 0o077, 0)
+                self.assertEqual(os.stat(payload).st_mode & 0o077, 0)
 
             # 3. Verify detects corrupted payload without overwriting
             payload.write_text("corrupted\n", encoding="utf-8")
@@ -799,6 +805,9 @@ class TestPrepareDatasetTransformations(unittest.TestCase):
             self.assertTrue(processed_csv.exists())
             self.assertEqual(_common.sha256_file(processed_csv), expected_sha)
             self.assertEqual(manifest.read_text(encoding="utf-8"), manifest_text)
+            if os.name == "posix":
+                self.assertEqual(os.stat(processed_csv.parent).st_mode & 0o077, 0)
+                self.assertEqual(os.stat(processed_csv).st_mode & 0o077, 0)
 
             # 3. Raw input checksum mismatch aborts preparation before reading CSV
             processed_csv.unlink()

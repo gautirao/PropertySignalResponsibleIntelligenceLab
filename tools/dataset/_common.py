@@ -69,6 +69,34 @@ def load_dotenv_keys(env_file: Path, allowed_keys: set[str]) -> None:
         os.environ[key] = value
 
 
+def ensure_private_dir(dir_path: Path) -> None:
+    """Create a directory if needed and restrict it to owner-only (0700) on POSIX."""
+    dir_path.mkdir(parents=True, exist_ok=True)
+    if os.name == "posix":
+        os.chmod(dir_path, 0o700)
+
+
+def write_private_bytes(path: Path, data: bytes) -> None:
+    """Write bytes to `path` with owner-only (0600) permissions on POSIX."""
+    ensure_private_dir(path.parent)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+    fd = os.open(path, flags, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+    except Exception:
+        path.unlink(missing_ok=True)
+        raise
+    if os.name == "posix":
+        os.chmod(path, 0o600)
+
+
+def enforce_private_file(path: Path) -> None:
+    """Restrict an existing file to owner-only (0600) permissions on POSIX."""
+    if os.name == "posix":
+        os.chmod(path, 0o600)
+
+
 def is_finalised_in_git(manifest_path: Path) -> bool:
     """Return True if `manifest_path` is already committed in Git HEAD."""
     try:

@@ -27,9 +27,11 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from _common import (
     REPO_ROOT,
     SNAPSHOT_ID,
+    ensure_private_dir,
     load_dotenv_keys,
     read_manifest_checksum,
     sha256_file,
+    write_private_bytes,
 )
 
 ARCHIVE_ENV_VARS = (
@@ -140,9 +142,7 @@ def store_raw_snapshot(
             f"manifest ({expected_sha}); refusing to archive unverified payload."
         )
 
-    archive_dir.mkdir(parents=True, exist_ok=True)
-    if os.name == "posix":
-        os.chmod(archive_dir, 0o700)
+    ensure_private_dir(archive_dir)
     _check_private_mode(archive_dir, "archive directory")
 
     enc_path = archive_path_for(archive_dir, snapshot_id)
@@ -157,16 +157,7 @@ def store_raw_snapshot(
     ciphertext = AESGCM(key).encrypt(nonce, plaintext, _aad_for(snapshot_id, expected_sha))
 
     tmp_path = enc_path.with_suffix(".enc.tmp")
-    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
-    fd = os.open(tmp_path, flags, 0o600)
-    try:
-        with os.fdopen(fd, "wb") as f:
-            f.write(MAGIC_HEADER + nonce + ciphertext)
-    except Exception:
-        tmp_path.unlink(missing_ok=True)
-        raise
-    if os.name == "posix":
-        os.chmod(tmp_path, 0o600)
+    write_private_bytes(tmp_path, MAGIC_HEADER + nonce + ciphertext)
     tmp_path.replace(enc_path)
     return enc_path
 
@@ -207,9 +198,9 @@ def restore_raw_snapshot(
     enc_path = archive_path_for(archive_dir, snapshot_id)
     plaintext = _decrypt_to_bytes(enc_path, archive_dir, snapshot_id, expected_sha, raw_key)
 
-    payload_path.parent.mkdir(parents=True, exist_ok=True)
+    ensure_private_dir(payload_path.parent)
     tmp_path = payload_path.with_suffix(".tmp")
-    tmp_path.write_bytes(plaintext)
+    write_private_bytes(tmp_path, plaintext)
     actual_sha = sha256_file(tmp_path)
     if actual_sha != expected_sha:
         tmp_path.unlink(missing_ok=True)
