@@ -169,24 +169,48 @@ def verify_readonly_connection(conn) -> None:
                 "use a dedicated read-only database role."
             )
 
-        for table_name in ("public.property_listings", "public.areas", "public.cities"):
-            for privilege in ("INSERT", "UPDATE", "DELETE", "TRUNCATE"):
-                cur.execute(
-                    "select has_table_privilege(current_user, %s, %s)",
-                    (table_name, privilege),
-                )
-                row = cur.fetchone()
-                if row and bool(row[0]):
-                    raise RuntimeError(
-                        f"Connected role holds database-level {privilege} privilege on {table_name}; "
-                        "use a read-only database role (e.g. supabase_read_only_user)."
-                    )
-
-        cur.execute("select has_schema_privilege(current_user, 'public', 'CREATE')")
-        schema_create = cur.fetchone()
-        if schema_create and bool(schema_create[0]):
+        cur.execute(
+            """
+            select n.nspname || '.' || c.relname
+            from pg_class c
+            join pg_namespace n on n.oid = c.relnamespace
+            where c.relkind in ('r', 'p', 'v', 'm', 'f')
+              and n.nspname not in ('pg_catalog', 'information_schema')
+              and n.nspname not like 'pg_toast%'
+              and has_table_privilege(current_user, c.oid, 'INSERT, UPDATE, DELETE, TRUNCATE')
+            limit 1
+            """
+        )
+        writable_table = cur.fetchone()
+        if writable_table:
             raise RuntimeError(
-                "Connected role holds CREATE privilege on schema public; "
+                f"Connected role holds database-level write privilege on {writable_table[0]}; "
+                "use a read-only database role (e.g. supabase_read_only_user)."
+            )
+
+        cur.execute(
+            """
+            select nspname
+            from pg_namespace
+            where nspname not in ('pg_catalog', 'information_schema')
+              and nspname not like 'pg_temp%'
+              and nspname not like 'pg_toast%'
+              and has_schema_privilege(current_user, oid, 'CREATE')
+            limit 1
+            """
+        )
+        creatable_schema = cur.fetchone()
+        if creatable_schema:
+            raise RuntimeError(
+                f"Connected role holds CREATE privilege on schema {creatable_schema[0]}; "
+                "use a read-only database role."
+            )
+
+        cur.execute("select has_database_privilege(current_user, current_database(), 'CREATE')")
+        db_create = cur.fetchone()
+        if db_create and bool(db_create[0]):
+            raise RuntimeError(
+                "Connected role holds CREATE privilege on current_database(); "
                 "use a read-only database role."
             )
     finally:

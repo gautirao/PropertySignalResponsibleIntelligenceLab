@@ -82,7 +82,9 @@ HISTORICAL_GENERATOR_SHA = "2c9c207a18c825e177213b632469e9ed152f752d"
 def _make_readonly_cursor(
     tx_ro: str = "on",
     role_flags=(False, False, False),
-    bad_privilege_query: str | None = None,
+    writable_table: str | None = None,
+    creatable_schema: str | None = None,
+    db_create: bool = False,
 ):
     """Build a mock DB cursor answering verify_readonly_connection() queries."""
     cur = mock.MagicMock()
@@ -95,15 +97,11 @@ def _make_readonly_cursor(
         elif "from pg_roles" in q:
             last_result["val"] = role_flags
         elif "has_table_privilege" in q:
-            if bad_privilege_query and params and params[0] == bad_privilege_query[0] and params[1] == bad_privilege_query[1]:
-                last_result["val"] = (True,)
-            else:
-                last_result["val"] = (False,)
+            last_result["val"] = (writable_table,) if writable_table else None
         elif "has_schema_privilege" in q:
-            if bad_privilege_query == ("public", "CREATE"):
-                last_result["val"] = (True,)
-            else:
-                last_result["val"] = (False,)
+            last_result["val"] = (creatable_schema,) if creatable_schema else None
+        elif "has_database_privilege" in q:
+            last_result["val"] = (db_create,)
         else:
             last_result["val"] = None
 
@@ -183,8 +181,9 @@ class TestArchitectureAndSecurityGuardrails(unittest.TestCase):
         cases = [
             ("tx_off", _make_readonly_cursor(tx_ro="off")),
             ("superuser", _make_readonly_cursor(role_flags=(True, False, False))),
-            ("table_insert", _make_readonly_cursor(bad_privilege_query=("public.property_listings", "INSERT"))),
-            ("schema_create", _make_readonly_cursor(bad_privilege_query=("public", "CREATE"))),
+            ("any_writable_table", _make_readonly_cursor(writable_table="analytics.other_table")),
+            ("any_creatable_schema", _make_readonly_cursor(creatable_schema="analytics")),
+            ("db_create", _make_readonly_cursor(db_create=True)),
         ]
         for label, cursor in cases:
             with self.subTest(case=label):
