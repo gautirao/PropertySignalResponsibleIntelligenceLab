@@ -15,11 +15,16 @@ with 497 `areas` rows pointing to it. Joining `property_listings.area_key
 -> areas -> cities` and filtering to Bangalore (any status/purpose) gives
 **4,722** rows.
 
-Two join-completeness caveats, checked and found immaterial for this
-cohort:
-- 2,561 `property_listings` rows database-wide have `area_key IS NULL`
-  (can't be attributed to any city via this join) — none of these can be
-  Bangalore candidates missed by the join, since they have no area at all.
+Two join-completeness caveats:
+- At `v001` extraction (`2026-09-30`), 2,561 `property_listings` rows
+  database-wide had `area_key IS NULL`. An inner join on `area_key`
+  selects only canonically area-resolved listings and does not itself
+  prove unmapped rows lie outside Bangalore. A follow-up check on
+  `area_key IS NULL` rows matching `listing_purpose = 'sale'`,
+  `status = 'LIVE'`, `archived_at IS NULL`, `is_duplicate = false`,
+  `is_valid = true`, and `listing_family = 'RESIDENTIAL'` found only 2
+  rows database-wide, 0 of which fell inside Bangalore's coordinate
+  bounding box (`12.70..13.25` N, `77.35..77.85` E).
 - Exactly 1 row database-wide has a non-null `area_key` with no matching
   `areas` row (an orphaned area_key) — negligible, not investigated
   further for this issue.
@@ -69,7 +74,7 @@ sale/LIVE/valid/non-duplicate/non-archived population.)
 property types appear in this cohort (those exist system-wide, but not
 among Bangalore sale/LIVE listings).
 
-## 4. Canonical Area distribution (residential cohort, top 15 of 312 distinct areas)
+## 4. Canonical Area distribution (residential cohort, top 15 of 312 distinct areas; 497 canonical Bangalore areas in `areas`)
 
 | Area | Count |
 |---|---|
@@ -89,8 +94,9 @@ among Bangalore sale/LIVE listings).
 | Balagere | 25 |
 | HSR Layout | 25 |
 
-No single Area dominates the cohort (max share ≈ 5.7%); the long tail
-extends to areas with a handful of listings each.
+No single Area dominates the cohort (max share ≈ 5.7%); 185 of the 497
+canonical Bangalore Areas in `areas` have 0 rows in this cohort, and the
+long tail extends to areas with a handful of listings each.
 
 ## 5. Missingness (residential cohort, N = 1,737)
 
@@ -163,32 +169,35 @@ and `house`: 72 (4.1%), across 312 distinct canonical Areas. Normalised
 
 ## 7. Provenance / representativeness caveat (load-bearing)
 
-This is the most important finding from profiling, and it shapes how this
-dataset should and should not be used:
+Separating **measured database facts**, **interpretation**, and
+**unverified upstream provenance**:
 
-- All 1,737 residential-cohort rows share **one** `created_at` timestamp:
-  `2026-07-02T20:27:06.444759Z`. `updated_at` spans the same day into the
-  next (359 distinct values, up to `2026-07-03T02:06:00.911357Z`) —
-  consistent with a bulk load followed by an automated area-resolution
-  pass, not organic, independently-timed listing creation.
-- `first_published_at` is NULL for all 1,737 rows.
-- `seller_type` is `'dealer'` and `trust_tier` is `'D'` for 100% of rows —
-  constants, not a real distribution.
-- `quality_score` was never computed (NULL for all rows).
-- Database-wide, `raw_post_id` is NULL for all 8,086 `property_listings`
-  rows, and the `raw_posts` table (which would hold the original scraped
-  feed post a listing was parsed from) has **zero** rows.
+- **Measured database facts:**
+  - All 1,737 residential-cohort rows share **one** `created_at`
+    timestamp: `2026-07-02T20:27:06.444759Z`.
+  - `updated_at` has 359 distinct values spanning ~5.6 hours through
+    `2026-07-03T02:06:00.911357Z`.
+  - `first_published_at`, `last_live_at`, `status_changed_at`, and
+    `quality_score` are `NULL` for all 1,737 rows.
+  - `seller_type` is `'dealer'` and `trust_tier` is `'D'` for 100% of
+    rows (constants, not a natural distribution).
+  - Database-wide, `raw_post_id` is `NULL` for all 8,086
+    `property_listings` rows, and `public.raw_posts` has **zero** rows.
+- **Interpretation:** The Bangalore residential-for-sale cohort was
+  inserted into `property_listings` in a single batch load rather than
+  created organically over time.
+- **Unverified upstream provenance:** Original external sources, true
+  pre-insertion listing dates, and the exact process behind the
+  post-insert `updated_at` updates cannot be verified from database tables
+  alone.
 
-Together, these indicate the current production database's Bangalore
-residential-for-sale data was populated by a bulk import/seed process
-rather than through PropertySignal's normal organic listing-intake
-pipeline. This dataset is a real production extract — not synthetic, not
-fixture data — but it is **not** representative of naturally-arriving
-listing volume, seasonality, seller-type mix, or trust/quality
-distribution. Any finding about "how listings arrive over time",
-"seller-type effects", or "trust-tier effects" drawn from this snapshot
-would be an artefact of the load process, not a property of the real
-listing population, and must not be reported as if it were.
+Consequently, this dataset is a genuine production extract — not
+synthetic, not fixture data — but its temporal, seller-type, and
+trust-tier fields reflect ingestion artefacts rather than organic
+market behaviour, and its external representativeness against Bangalore's
+housing market is unverified. Any claim about "how listings arrive over
+time", "seller-type effects", or "trust-tier effects" from this snapshot
+must not be reported as market evidence.
 
 ## 8. What this justifies
 

@@ -14,8 +14,10 @@ Run:
 
 Requires SUPABASE_DB_HOST, SUPABASE_DB_PORT, SUPABASE_DB_NAME,
 SUPABASE_DB_USER, SUPABASE_DB_PASSWORD in the environment (e.g. from a
-repository-root `.env`, loaded by the caller or by `--env-file`). Fails
-loudly if any are missing. Never prints credential values.
+repository-root `.env`, loaded by the caller or by `--env-file`) when
+creating a new snapshot or reproducing without an encrypted archive.
+`SUPABASE_DB_USER` must be a database-level read-only role. Never prints
+credential values.
 """
 import argparse
 import csv
@@ -30,9 +32,16 @@ from _common import (
     REPO_ROOT,
     SNAPSHOT_ID,
     get_git_sha,
+    load_dotenv_keys,
     read_manifest_checksum,
     sha256_file,
     snapshot_action,
+)
+from archive_snapshot import (
+    ARCHIVE_ENV_VARS,
+    archive_path_for,
+    resolve_archive_dir,
+    restore_raw_snapshot,
 )
 
 SNAPSHOT_DIR = REPO_ROOT / "data" / "raw" / SNAPSHOT_ID
@@ -46,6 +55,7 @@ REQUIRED_ENV_VARS = [
     "SUPABASE_DB_USER",
     "SUPABASE_DB_PASSWORD",
 ]
+ALLOWED_ENV_VARS = set(REQUIRED_ENV_VARS) | set(ARCHIVE_ENV_VARS)
 
 # Bangalore residential-for-sale cohort, per issue #2 PLAN_REVIEW:
 # canonical city = Bangalore via property_listings.area_key -> areas -> cities,
@@ -126,18 +136,59 @@ def require_env(name: str) -> str:
 
 
 def load_dotenv_if_present(env_file: Path) -> None:
-    if not env_file.exists():
-        return
-    with open(env_file) as f:
-        for line in f:
-            line = line.strip()
-            if not line or line.startswith("#") or "=" not in line:
-                continue
-            key, _, value = line.partition("=")
-            key = key.strip()
-            value = value.strip().strip('"').strip("'")
-            if key and key not in os.environ:
-                os.environ[key] = value
+    load_dotenv_keys(env_file, ALLOWED_ENV_VARS)
+
+
+def verify_readonly_connection(conn) -> None:
+    """Fail closed unless both session-level and database-level access are read-only."""
+    cur = conn.cursor()
+    try:
+        cur.execute("show transaction_read_only")
+        tx_ro = cur.fetchone()
+        if not tx_ro or str(tx_ro[0]).lower() != "on":
+            raise RuntimeError("Database session failed to enter transaction_read_only=on.")
+
+        cur.execute(
+            """
+            select
+                rolsuper,
+                rolcreaterole,
+                rolcreatedb
+            from pg_roles
+            where rolname = current_user
+            """
+        )
+        role_flags = cur.fetchone()
+        if not role_flags:
+            raise RuntimeError("Unable to inspect current_user privileges in pg_roles.")
+        if any(bool(flag) for flag in role_flags):
+            raise RuntimeError(
+                "Connected role holds elevated admin privileges (super/createrole/createdb); "
+                "use a dedicated read-only database role."
+            )
+
+        for table_name in ("public.property_listings", "public.areas", "public.cities"):
+            for privilege in ("INSERT", "UPDATE", "DELETE", "TRUNCATE"):
+                cur.execute(
+                    "select has_table_privilege(current_user, %s, %s)",
+                    (table_name, privilege),
+                )
+                row = cur.fetchone()
+                if row and bool(row[0]):
+                    raise RuntimeError(
+                        f"Connected role holds database-level {privilege} privilege on {table_name}; "
+                        "use a read-only database role (e.g. supabase_read_only_user)."
+                    )
+
+        cur.execute("select has_schema_privilege(current_user, 'public', 'CREATE')")
+        schema_create = cur.fetchone()
+        if schema_create and bool(schema_create[0]):
+            raise RuntimeError(
+                "Connected role holds CREATE privilege on schema public; "
+                "use a read-only database role."
+            )
+    finally:
+        cur.close()
 
 
 def connect_read_only():
@@ -150,20 +201,30 @@ def connect_read_only():
         sslmode="require",
         connect_timeout=15,
     )
-    # Belt-and-braces: reject any write attempted through this connection,
-    # even accidentally, at the database session level.
+    # Belt-and-braces: reject any write attempted through this connection at
+    # the database session level AND verify the role itself is read-only.
     conn.set_session(readonly=True, autocommit=True)
+    try:
+        verify_readonly_connection(conn)
+    except RuntimeError as exc:
+        conn.close()
+        print(f"ERROR: {exc}", file=sys.stderr)
+        sys.exit(1)
     return conn
 
 
 def run_extraction():
     conn = connect_read_only()
-    cur = conn.cursor()
-    cur.execute(COHORT_SQL)
-    columns = [desc[0] for desc in cur.description]
-    rows = cur.fetchall()
-    cur.close()
-    conn.close()
+    try:
+        cur = conn.cursor()
+        try:
+            cur.execute(COHORT_SQL)
+            columns = [desc[0] for desc in cur.description]
+            rows = cur.fetchall()
+        finally:
+            cur.close()
+    finally:
+        conn.close()
     return columns, rows
 
 
@@ -180,18 +241,15 @@ def main():
     parser.add_argument(
         "--env-file",
         default=str(REPO_ROOT / ".env"),
-        help="Path to a .env file to load SUPABASE_* variables from (default: repo-root .env). Never committed.",
-    )
-    parser.add_argument(
-        "--allow-overwrite",
-        action="store_true",
-        help="Overwrite this snapshot id's existing payload/manifest. Only for iterating "
-        "before this snapshot is committed as final — never use on an already-finalised "
-        "snapshot; take a new snapshot id instead.",
+        help="Path to a .env file to load SUPABASE_* / archive variables from (default: repo-root .env). Never committed.",
     )
     args = parser.parse_args()
 
-    action = snapshot_action(MANIFEST_PATH, PAYLOAD_PATH, args.allow_overwrite)
+    try:
+        action = snapshot_action(MANIFEST_PATH, PAYLOAD_PATH)
+    except RuntimeError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        sys.exit(1)
 
     if action == "verify":
         actual = sha256_file(PAYLOAD_PATH)
@@ -213,14 +271,34 @@ def main():
         sys.exit(1)
 
     load_dotenv_if_present(Path(args.env_file))
-    for var in REQUIRED_ENV_VARS:
-        require_env(var)  # fail loudly before connecting if anything is missing
 
     if action == "reproduce":
-        # Manifest exists (this snapshot was already taken and committed)
-        # but the payload isn't on disk (e.g. a fresh clone). Regenerate
-        # it to a temp path and only install it if it reproduces the
-        # exact committed checksum — never rewrite the manifest here.
+        # Prefer the encrypted, access-controlled snapshot archive so
+        # reproduction does not depend on mutable production DB state.
+        raw_archive_dir = os.environ.get("RESEARCH_SNAPSHOT_ARCHIVE_DIR")
+        raw_archive_key = os.environ.get("RESEARCH_SNAPSHOT_ARCHIVE_KEY")
+        if raw_archive_dir and raw_archive_key:
+            archive_dir = resolve_archive_dir(raw_archive_dir)
+            if archive_path_for(archive_dir, SNAPSHOT_ID).exists():
+                restore_raw_snapshot(
+                    SNAPSHOT_ID,
+                    MANIFEST_PATH,
+                    PAYLOAD_PATH,
+                    archive_dir,
+                    raw_archive_key,
+                )
+                print(
+                    f"Restored payload for snapshot '{SNAPSHOT_ID}' from encrypted archive; "
+                    f"matches committed manifest checksum. Installed at "
+                    f"{PAYLOAD_PATH.relative_to(REPO_ROOT)}. No production DB connection opened."
+                )
+                return
+
+        for var in REQUIRED_ENV_VARS:
+            require_env(var)  # fail loudly before connecting if anything is missing
+
+        # Fallback: regenerate to a temp path and only install if it reproduces
+        # the exact committed checksum — never rewrite the manifest here.
         columns, rows = run_extraction()
         tmp_path = PAYLOAD_PATH.with_suffix(".tmp")
         write_payload_csv(tmp_path, columns, rows)
@@ -233,8 +311,8 @@ def main():
                 f"produced a payload with sha256 {actual}, which does not match the "
                 f"checksum committed in {MANIFEST_PATH} ({recorded}). Production data "
                 "has changed since this snapshot was taken, so it can no longer be "
-                "reproduced byte-for-byte. Take a new snapshot id instead of trying to "
-                "reproduce this one.",
+                "reproduced from production; restore from the encrypted archive or "
+                "take a new snapshot id.",
                 file=sys.stderr,
             )
             sys.exit(1)
@@ -246,8 +324,10 @@ def main():
         print("No credential values were printed.")
         return
 
-    # action == "create": no manifest exists yet for this id, or
-    # --allow-overwrite was passed for pre-finalisation iteration.
+    for var in REQUIRED_ENV_VARS:
+        require_env(var)  # fail loudly before connecting if anything is missing
+
+    # action == "create": no manifest exists on disk or in Git HEAD.
     extracted_at = datetime.now(timezone.utc)
     columns, rows = run_extraction()
     write_payload_csv(PAYLOAD_PATH, columns, rows)
@@ -287,7 +367,7 @@ exclusions:
     survey_number, video_url, search_vector, geog, boundary are intentionally not
     selected by this export. See tools/dataset/export_snapshot.py COHORT_SQL comment.
 """
-    MANIFEST_PATH.write_text(manifest)
+    MANIFEST_PATH.write_text(manifest, encoding="utf-8")
 
     print(f"Wrote {row_count} rows x {field_count} fields to {PAYLOAD_PATH.relative_to(REPO_ROOT)}")
     print(f"Manifest: {MANIFEST_PATH.relative_to(REPO_ROOT)}")

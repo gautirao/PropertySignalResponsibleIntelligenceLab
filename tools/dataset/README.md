@@ -10,13 +10,20 @@ database connection or production credentials — see
 
 ```text
 export_snapshot.py   → the ONLY script with production DB access.
-                        Read-only connection, fails loudly if SUPABASE_*
+                        Enforces SSL + session-level AND database-level
+                        read-only permissions, fails loudly if SUPABASE_*
                         env vars are missing, writes data/raw/<snapshot>/
-                        and nothing else. No cleaning, no modelling.
+                        and nothing else. In `reproduce` mode, restores
+                        from the encrypted archive first (zero DB access).
 
-prepare_dataset.py   → NO production DB access, ever. Reads a data/raw/
-                        snapshot already on disk and writes a cleaned,
-                        minimised, research-ready data/processed/<snapshot>/.
+archive_snapshot.py  → NO production DB access, ever. Seals/verifies/
+                        restores `data/raw/<snapshot>/` CSV payloads in
+                        an owner-only (0700/0600) AES-256-GCM encrypted
+                        directory outside the repository working tree.
+
+prepare_dataset.py   → NO production DB access, ever. Verifies the raw
+                        snapshot's SHA-256 against its manifest before
+                        reading, and writes data/processed/<snapshot>/.
 ```
 
 Keeping them separate means a bug or change in the cleaning/preparation
@@ -37,15 +44,18 @@ pip install -r tools/dataset/requirements.txt
 ## Run
 
 ```bash
-# 1. dedicated export — requires repository-root .env with
-#    SUPABASE_DB_HOST, SUPABASE_DB_PORT, SUPABASE_DB_NAME,
-#    SUPABASE_DB_USER, SUPABASE_DB_PASSWORD (never committed)
+# 1. preserve / verify raw snapshot in encrypted 0700/0600 archive (outside repo)
+python3 tools/dataset/archive_snapshot.py store
+python3 tools/dataset/archive_snapshot.py verify
+
+# 2. dedicated export/restore — restores from encrypted archive first when
+#    configured; live DB path requires a read-only SUPABASE_DB_USER role
 python3 tools/dataset/export_snapshot.py
 
-# 2. preparation — no credentials needed, reads the raw snapshot from disk
+# 3. preparation — verifies raw input SHA-256 first, no credentials needed
 python3 tools/dataset/prepare_dataset.py
 
-# 3. offline guardrail and transformation tests — no credentials or DB access
+# 4. offline guardrail and transformation tests (also run in GitHub Actions CI)
 python3 -m unittest discover -s tests -v
 ```
 
@@ -54,10 +64,10 @@ python3 -m unittest discover -s tests -v
 - When payloads already exist locally (`verify` mode):
   - `export_snapshot.py`: `Snapshot 'ps-dataset-20260930-v001' already taken; existing payload checksum matches the committed manifest. Nothing to do.`
   - `prepare_dataset.py`: `Processed dataset 'ps-dataset-20260930-v001-processed' already built; existing payload checksum matches the committed manifest. Nothing to do.`
-- On a fresh clone (`reproduce` mode, payloads absent):
-  - `export_snapshot.py`: `Reproduced payload for snapshot 'ps-dataset-20260930-v001' matches the committed manifest checksum; installed at data/raw/ps-dataset-20260930-v001/payload/property_listings_bangalore_residential_sale.csv.` and `No credential values were printed.`
+- On a fresh clone (`reproduce` mode, payloads absent, encrypted archive configured):
+  - `export_snapshot.py`: `Restored payload for snapshot 'ps-dataset-20260930-v001' from encrypted archive; matches committed manifest checksum. Installed at data/raw/ps-dataset-20260930-v001/payload/property_listings_bangalore_residential_sale.csv. No production DB connection opened.`
   - `prepare_dataset.py`: `Reproduced payload for 'ps-dataset-20260930-v001-processed' matches the committed manifest checksum; installed at data/processed/ps-dataset-20260930-v001-processed/payload/bangalore_residential_sale_processed.csv.`
-- Offline tests: `Ran 17 tests ... OK`.
+- Offline tests: `Ran 21 tests ... OK`.
 
 ## Snapshots are immutable — but still reproducible from a fresh clone
 
@@ -67,12 +77,17 @@ reuse a dataset version for a different snapshot"). Both scripts decide
 what to do based on what already exists for the current snapshot id (see
 `snapshot_action` in `_common.py`):
 
-| Manifest exists? | Payload exists? | `--allow-overwrite`? | Action |
+| Manifest exists? | Payload exists? | Finalised in Git `HEAD`? | Action |
 |---|---|---|---|
-| no | — | — | **create**: fresh extraction, writes payload + manifest. |
-| yes | yes | no | **verify**: checks the existing payload's sha256 against the committed manifest. Matches → prints and exits cleanly, nothing written. Mismatch → hard error (payload may be corrupted/stale); neither file is touched. |
-| yes | no | no | **reproduce**: this is the normal case right after a fresh `git clone`, since payloads are gitignored. Re-derives the payload to a temp file, compares its sha256 against the committed manifest, and only installs it if it matches exactly. The manifest is never rewritten in this path. A checksum mismatch here means the underlying data has genuinely changed since the snapshot was taken (e.g. production data changed for `export_snapshot.py`) — that's a hard failure telling you to take a new snapshot id, not something this script will paper over. |
-| yes | either | **yes** | **create** (forced): fully re-extracts and rewrites both payload and manifest. Only for iterating on this snapshot before it is committed as final — never use this to replace an already-committed, finalised snapshot; take a new snapshot id instead. |
+| no | — | no | **create**: fresh extraction, writes payload + manifest. |
+| no | — | **yes** | **error**: refuses to recreate/overwrite a finalised snapshot; bump `SNAPSHOT_ID` instead. |
+| yes | yes | — | **verify**: checks the existing payload's sha256 against the committed manifest. Matches → prints and exits cleanly, nothing written. Mismatch → hard error; neither file is touched. |
+| yes | no | — | **reproduce**: normal fresh-clone state. `export_snapshot.py` restores from the encrypted archive first (zero DB access); otherwise re-extracts to a temp file and installs only if its sha256 matches the committed manifest. `prepare_dataset.py` verifies the raw input sha256 first, then rebuilds and installs only on exact checksum match. Manifests are never rewritten. |
+
+`--allow-overwrite` has been removed. Historical generator commit
+`2c9c207a18c825e177213b632469e9ed152f752d` produced the `v001` manifests;
+subsequent commits harden immutability, encrypted archiving, DB-role
+verification, and CI without altering the frozen `v001` datasets.
 
 If you need a new snapshot of current production data (not just to
 reproduce this one), bump `SNAPSHOT_ID` in `_common.py` to a new
@@ -84,21 +99,21 @@ dated/versioned id (e.g. `ps-dataset-20261015-v002`) and run without
 - No credential value is ever printed, logged, or written to any file
   these scripts produce (manifests, schema files, stdout). Only *names*
   of missing required variables are printed, never values.
-- `export_snapshot.py` uses a read-only database session
-  (`conn.set_session(readonly=True)`) as a second line of defence beyond
-  the credentials' own scope.
+- `export_snapshot.py` enforces both a read-only database session
+  (`conn.set_session(readonly=True, autocommit=True)`) and database-level
+  read-only role verification (`verify_readonly_connection()` fails closed
+  if `SUPABASE_DB_USER` holds `INSERT`/`UPDATE`/`DELETE`/`TRUNCATE`/`CREATE`
+  or admin privileges). Historical note: `v001` (`2026-09-30`) used
+  session-level `readonly=True` over `postgres`; new DB runs require a
+  read-only role such as `supabase_read_only_user`.
 - `export_snapshot.py` fails immediately (non-zero exit, before
   connecting) if any required `SUPABASE_*` variable is missing — it must
   never silently fall back to another data source.
-- **`prepare_dataset.py` must never import `psycopg2` or open a database
-  connection.** This is a binding repository rule (see
-  `governance/research-principles.md` principle 1), verified locally by
-  AST static checks in `tests/test_dataset_pipeline.py` and enforced by
-  code review (note: there is no GitHub Actions CI workflow running on
-  push yet). Treat any change to `prepare_dataset.py` that touches
-  connections or credentials as a rule violation to flag in review. If a
-  future change genuinely needs production data, that data belongs in
-  `export_snapshot.py` instead.
+- **`prepare_dataset.py` and `archive_snapshot.py` must never import
+  `psycopg2` or reference `SUPABASE_DB_*` credentials.** This is a
+  binding repository rule verified locally and in GitHub Actions CI
+  (`.github/workflows/ci.yml`) by AST static checks in
+  `tests/test_dataset_pipeline.py`.
 - Nothing under `experiments/`, `research/`, or `demo/` may import from
   this directory's database-connecting code; they consume only the
   versioned snapshots these scripts produce.

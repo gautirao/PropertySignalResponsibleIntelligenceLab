@@ -14,15 +14,14 @@ pip install -r tools/dataset/requirements.txt
 python3 tools/dataset/prepare_dataset.py
 ```
 
-This processed dataset is **immutable**, but still reproducible from a
-fresh clone, in the same way as the raw snapshot it's derived from: if
-`manifest.yaml` exists but the gitignored payload doesn't (e.g. right
-after cloning), `prepare_dataset.py` rebuilds the payload from the raw
-snapshot and installs it only if its sha256 matches the checksum already
-committed in `manifest.yaml` — the manifest is never rewritten. See
-`tools/dataset/README.md` for the full create/verify/reproduce decision
-table. A fresh raw snapshot gets a new `SNAPSHOT_ID`, which yields a new
-`PROCESSED_ID` derived from it automatically.
+This processed dataset is **immutable**, and reproducible from a fresh
+clone: `prepare_dataset.py` first verifies the raw input CSV's SHA-256
+against `data/raw/ps-dataset-20260930-v001/manifest.yaml`, then
+rebuilds the processed CSV and installs it only if its SHA-256 matches
+the checksum committed in `manifest.yaml` — never rewriting the
+manifest. Historical generator commit
+`2c9c207a18c825e177213b632469e9ed152f752d` remains recorded in
+`manifest.yaml`. See `tools/dataset/README.md` for details.
 
 ## Row counts
 
@@ -60,10 +59,10 @@ Read `governance/data-card-v1.md` first. In particular:
 
 - `advertised_price_paise` is an advertised/listing price, **not** a
   verified completed transaction price.
-- This cohort was created in a small number of bulk-load batches on
-  2026-07-02 (see `provenance_created_at`), not through organically-timed
-  listings — it is not necessarily representative of "typical"
-  PropertySignal listing activity or seasonality.
+- This cohort shares a single `provenance_created_at` batch timestamp on
+  2026-07-02 (`2026-07-02T20:27:06.444759Z`), with unverified upstream
+  lineage, rather than organically-timed listings — external
+  representativeness is unverified.
 - `provenance_seller_type` and `provenance_trust_tier` do not vary in
   this snapshot; do not use them as predictive features expecting a
   signal that doesn't exist yet in this data.

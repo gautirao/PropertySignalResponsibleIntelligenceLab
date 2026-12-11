@@ -23,7 +23,7 @@
     {"name": "provenance_seller_type", "type": "string", "notes": "Constant 'dealer' for 100% of this cohort. Kept as audit/provenance context, NOT a default predictive feature — see governance/data-card-v1.md limitations. A model trained naively on this column would learn nothing generalisable, since it never varies in this snapshot."},
     {"name": "provenance_trust_tier", "type": "string", "notes": "Constant 'D' for 100% of this cohort. Same caveat as provenance_seller_type."},
     {"name": "provenance_created_at", "type": "timestamp", "notes": "All rows share one bulk-load timestamp (2026-07-02T20:27:06.444759Z). Do NOT use as a listing-age or recency feature — it reflects when this data was loaded into production, not when any listing was organically created."},
-    {"name": "provenance_updated_at", "type": "timestamp", "notes": "Spans a few hours after created_at (bulk-load + resolution pass). Same caveat: not organic update activity."}
+    {"name": "provenance_updated_at", "type": "timestamp", "notes": "Spans ~5.6 hours after created_at (post-insert batch updates; exact upstream job unverified from DB tables). Same caveat: not organic update activity."}
   ],
   "dropped_from_raw": [
     {"name": "id / listing_number", "reason": "replaced by research_id to avoid trivial production linkage"},

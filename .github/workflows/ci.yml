@@ -1,0 +1,31 @@
+name: Offline Dataset Guardrail & Unit Tests
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  offline-tests:
+    name: Offline Guardrails & Unit Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version-file: .python-version
+
+      - name: Install pinned dependencies
+        run: pip install --no-cache-dir -r tools/dataset/requirements.txt
+
+      - name: Run offline unit and guardrail tests
+        run: python3 -m unittest discover -s tests -v

@@ -7,6 +7,7 @@
 secrets/
 credentials.json
 *.credentials
+*.enc
 
 # --- Local datasets & data artefacts ---
 # Dataset PAYLOADS are never committed. Snapshot PROVENANCE metadata

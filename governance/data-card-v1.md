@@ -40,11 +40,25 @@ export script ever touches production again. See the top-level
 `README.md`'s production-connection boundary and
 `governance/research-principles.md` principle 1.
 
+**Historical generator SHA vs. subsequent pipeline hardening:**
+- **Historical generator SHA (`2c9c207a18c825e177213b632469e9ed152f752d`):**
+  exact commit of `tools/dataset/{_common,export_snapshot,prepare_dataset}.py`
+  that generated the immutable `v001` raw/processed payloads and `manifest.yaml`
+  files on `2026-09-30`. Both `manifest.yaml` files and both SHA-256 digests
+  remain unchanged.
+- **Subsequent hardening (post-`2c9c207`):** added the AES-256-GCM
+  encrypted snapshot archive (`tools/dataset/archive_snapshot.py`) so
+  `v001` reproduction no longer depends on mutable production data,
+  removed `--allow-overwrite` with a Git-HEAD finality guard, added
+  pre-preparation raw SHA-256 verification, added database-level read-only
+  role verification, and added offline GitHub Actions CI
+  (`.github/workflows/ci.yml`).
+
 ## 3. Research methodology & design decisions
 
-Following **Datasheets for Datasets** (Gebru et al., 2021) and **Data Cards**
-(Pushkarna et al., 2022), this dataset is treated as a first-class research
-artefact whose design decisions are documented before any model is trained:
+Following **Datasheets for Datasets** [1] and **Data Cards** [2], this
+dataset is treated as a first-class research artefact whose design
+decisions are documented before any model is trained:
 
 1. **Empirical profiling before cohort freeze.** Rather than assuming schema
    columns were populated as named, we profiled the live database first
@@ -54,18 +68,27 @@ artefact whose design decisions are documented before any model is trained:
    contained legacy NULLs in this slice.
 2. **Strict production-DB isolation boundary.** Only
    `tools/dataset/export_snapshot.py` connects to Supabase, using
-   `sslmode="require"` and `conn.set_session(readonly=True, autocommit=True)`.
-   `tools/dataset/prepare_dataset.py` and all downstream code never connect
-   to production. This boundary is a binding repository policy enforced by
-   code review and verified locally by AST static checks in
-   `tests/test_dataset_pipeline.py` (while noting that no GitHub Actions CI
-   workflow runs automatically on push yet).
-3. **Immutable yet reproducible snapshots.** Sensitive CSV payloads are
-   gitignored (`data/**/payload/`), while `manifest.yaml` and `schema.json`
-   are tracked. `tools/dataset/_common.py`'s `snapshot_action()` implements
-   three explicit states (`create` / `verify` / `reproduce`) so a fresh clone
-   can re-materialise the payload and verify its SHA-256 digest against the
-   committed manifest without mutating `v001`.
+   `sslmode="require"`, `conn.set_session(readonly=True, autocommit=True)`,
+   and `verify_readonly_connection()` (which checks `SHOW transaction_read_only = on`,
+   `pg_roles`, `has_table_privilege`, and `has_schema_privilege` and fails
+   closed if `SUPABASE_DB_USER` holds any write or DDL grant). Historical
+   note: the `2026-09-30` `v001` extraction used session-level
+   `readonly=True` over `.env`'s `postgres` role (catalog inspection
+   later showed `postgres` holds DB-level write grants while
+   `supabase_read_only_user` is `SELECT`-only). `prepare_dataset.py`,
+   `archive_snapshot.py`, and all downstream code never connect to
+   production, verified both locally and in offline GitHub Actions CI
+   (`.github/workflows/ci.yml`).
+3. **Immutable yet archive-reproducible snapshots.** Sensitive CSV
+   payloads are gitignored (`data/**/payload/`), while `manifest.yaml` and
+   `schema.json` are tracked. `--allow-overwrite` has been removed and
+   `tools/dataset/_common.py`'s `snapshot_action()` blocks recreating any
+   manifest committed in Git `HEAD`. `prepare_dataset.py` verifies the
+   raw CSV SHA-256 against `data/raw/.../manifest.yaml` before reading,
+   and `export_snapshot.py` restores `v001` offline from the owner-only
+   (`0700`/`0600`) AES-256-GCM encrypted archive
+   (`tools/dataset/archive_snapshot.py`) first so reproduction does not
+   depend on mutable production data.
 4. **Counted exclusion over silent imputation.** Two raw rows have
    `price_status = 'NUMERIC'` with `price_paise IS NULL`. They are dropped
    deterministically and counted in the processed manifest (`dropped_missing_price_target: 2`)
@@ -119,15 +142,15 @@ advertised/asking price, in paise, as stored in
 > model trained on this target as predicting *asking* price, and label
 > every downstream chart, report, or claim accordingly.
 
-In **hedonic pricing theory** (Rosen, 1974), property price decomposes into
+In **hedonic pricing theory** [6], property price decomposes into
 implicit marginal prices of structural and locational attributes under
 market-clearing equilibrium. However, **housing search and bargaining
-microstructure** (Han & Strange, 2015) shows that asking prices reflect
-seller strategic anchoring, negotiation headroom, and dealer pricing
-heuristics rather than realised transaction prices. Confusing asking price
-with market value is a **construct-validity** mismatch (Jacobs & Wallach,
-2021): a model can achieve low prediction error against `advertised_price_paise`
-while remaining unvalidated for transaction valuation.
+microstructure** [7] shows that asking prices reflect seller strategic
+anchoring, negotiation headroom, and dealer pricing heuristics rather
+than realised transaction prices. Confusing asking price with market
+value is a **construct-validity** mismatch [8]: a model can achieve low
+prediction error against `advertised_price_paise` while remaining
+unvalidated for transaction valuation.
 
 Two raw rows had `price_status = 'NUMERIC'` with `price_paise IS NULL` —
 a data-quality inconsistency, not a legitimate "price on request" case
@@ -153,7 +176,7 @@ excluded and why:
   holds production ids can recompute the same hash and re-link a row —
   it prevents casual/accidental linkage, not linkage by someone with the
   source data.
-- **Exact coordinates as quasi-identifiers** (Sweeney, 2002): the raw
+- **Exact coordinates as quasi-identifiers** [4]: the raw
   snapshot (gitignored, not distributed) carries exact `latitude`/
   `longitude`; the processed dataset carries only `latitude_rounded`/
   `longitude_rounded` (2 decimal places, ~1.11 km grid at Bangalore's
@@ -185,39 +208,52 @@ excluded and why:
   mean 1,548.31 sqft; max 17,157.67 sqft (0% missing).
 
 **Provenance & representativeness caveat (load-bearing):**
-Profiling (§7 of the profiling report) found that all 1,737 residential-cohort
-rows share a single `created_at` timestamp (`2026-07-02T20:27:06.444759Z`),
-`first_published_at` is NULL for all of them, `seller_type` is `'dealer'`
-and `trust_tier` is `'D'` for 100% of rows, `quality_score` was never
-computed, and `raw_post_id` is NULL for all 8,086 `property_listings`
-rows database-wide (`raw_posts` itself is empty).
+Separating measured database evidence from interpretation and unknown
+upstream lineage (§7 of the profiling report):
 
-This indicates the current production database's Bangalore
-residential-for-sale data arrived via a **bulk import/seed process**, not
-PropertySignal's normal organic listing-intake pipeline. Concretely:
+- **Measured database facts:** All 1,737 residential-cohort rows share a
+  single `created_at` timestamp (`2026-07-02T20:27:06.444759Z`);
+  `updated_at` has 359 distinct values through `2026-07-03T02:06:00.911357Z`;
+  `first_published_at`, `last_live_at`, `status_changed_at`, and
+  `quality_score` are `NULL` for 100% of rows; `seller_type` is `'dealer'`
+  and `trust_tier` is `'D'` for 100% of rows; `raw_post_id` is `NULL`
+  across all 8,086 `property_listings` rows and `public.raw_posts` has 0
+  rows.
+- **Interpretation:** The Bangalore residential-for-sale cohort was
+  inserted into `property_listings` in a single batch load rather than
+  created one-by-one over time.
+- **Unverified upstream provenance:** Original external portal/feed
+  sources, true pre-insertion listing creation dates, and the exact job
+  that produced the post-insert `updated_at` timestamps cannot be
+  verified from the database tables alone.
+
+Concretely:
 
 - The dataset is a genuine production extract — not synthetic, not a
-  fixture — but its temporal, seller-type, and trust-tier distribution is
-  an artefact of one load event, not a sample of how listings naturally
-  arrive.
+  fixture — but its temporal, seller-type, and trust-tier values are
+  artefacts of ingestion, not a sample of organic listing behaviour.
 - Any "listing volume over time," "seller-type effect," or "trust-tier
-  effect" finding drawn from this snapshot would describe the import
-  process, not the real listing population, and must be labelled
-  **speculation, not evidence**, if reported at all (see
-  `governance/research-principles.md` principle 8).
-- Area coverage spans 312 distinct canonical Areas (no single Area exceeds
-  ~5.7% of the cohort) but is skewed toward outer-ring/IT-corridor areas
-  (Whitefield, Electronic City, K R Puram, Varthur) — consistent with where
-  apartment-heavy bulk listing data tends to concentrate, not independently
-  verified as representative of Bangalore's residential market as a whole.
-- **Structured missingness (Rubin, 1976):** Meaningful missingness remains
-  in the processed dataset: `property_age` 53.72% null (932/1,735),
-  `facing` 39.02% null (677/1,735), `bathrooms` 33.66% null (584/1,735).
-  In real-estate portals, omission is typically **MAR** (Missing At Random,
-  e.g. correlated with property type or dealer template) or **MNAR**
-  (Missing Not At Random, e.g. older buildings omitting age), rather than
-  MCAR. Models trained on this data must handle these nulls explicitly
-  (e.g. missingness indicators), not silently impute zero or assume MCAR.
+  effect" claim drawn from this snapshot would describe ingestion
+  metadata rather than the real market, and must be labelled
+  **speculation, not evidence** (see `governance/research-principles.md`
+  principle 8).
+- **Unverified external representativeness:** Area coverage spans 312 of
+  497 canonical Bangalore Areas (no single Area exceeds ~5.7%; 185
+  canonical Bangalore Areas have 0 rows), `91.5%` of rows are apartments
+  (`0` residential plots/land), `100%` are `dealer` listings (`0` owner or
+  builder listings), and the canonical-Area inner join selects only rows
+  with `area_key IS NOT NULL`. External representativeness against
+  Bangalore's overall housing stock or property registration records is
+  **unverified**.
+- **Missingness [5]:** Meaningful missingness remains in the processed
+  dataset: `property_age` 53.72% null (932/1,735), `facing` 39.02% null
+  (677/1,735), `bathrooms` 33.66% null (584/1,735). The underlying
+  missing-data mechanism (MCAR, MAR, or MNAR [5]) is **untested in
+  Issue #2**. Issue #3 EDA can test against MCAR using observed
+  covariates, whereas distinguishing MAR from MNAR is unidentifiable
+  from observed snapshot data alone without external audit data [5].
+  Models trained on this data must handle these nulls explicitly (e.g.
+  missingness indicators) rather than silently imputing zero.
 - **De-identified is not anonymous.** Rounded coordinates plus canonical
   Area plus `built_area_sqft`/bedrooms/bathrooms can still be a narrow
   enough combination to be distinguishing for a specific listing in a
@@ -227,20 +263,26 @@ PropertySignal's normal organic listing-intake pipeline. Concretely:
 
 ## 9. Reproducibility commands, expected outputs & experimental evidence
 
-Given Python `3.11.15` (`.python-version`) and authorised `SUPABASE_*`
-credentials in a local gitignored `.env`:
+Given Python `3.11.15` (`.python-version`) and a local gitignored `.env`
+containing `RESEARCH_SNAPSHOT_ARCHIVE_DIR` / `RESEARCH_SNAPSHOT_ARCHIVE_KEY`
+(for encrypted archive restoration) and/or read-only `SUPABASE_DB_*`
+credentials (for new snapshots only):
 
 ```bash
 # 1. Install pinned environment
 pip install -r tools/dataset/requirements.txt
 
-# 2. Extract / verify / reproduce raw snapshot (read-only DB access)
+# 2. Preserve/verify raw snapshot in owner-only (0700/0600) encrypted archive
+python3 tools/dataset/archive_snapshot.py store
+python3 tools/dataset/archive_snapshot.py verify
+
+# 3. Verify or reproduce raw snapshot (archive-first, no DB needed when archived)
 python3 tools/dataset/export_snapshot.py
 
-# 3. Prepare / verify / reproduce processed dataset (no DB access)
+# 4. Verify raw input SHA-256 and prepare/verify processed dataset (no DB access)
 python3 tools/dataset/prepare_dataset.py
 
-# 4. Run offline guardrail and transformation unit tests
+# 5. Run offline guardrail and transformation unit tests (also run in GitHub Actions CI)
 python3 -m unittest discover -s tests -v
 ```
 
@@ -248,35 +290,41 @@ python3 -m unittest discover -s tests -v
 - *When local payloads already exist (`verify` mode):*
   - `export_snapshot.py`: `Snapshot 'ps-dataset-20260930-v001' already taken; existing payload checksum matches the committed manifest. Nothing to do.`
   - `prepare_dataset.py`: `Processed dataset 'ps-dataset-20260930-v001-processed' already built; existing payload checksum matches the committed manifest. Nothing to do.`
-- *After a fresh `git clone` (`reproduce` mode, payloads absent):*
-  - `export_snapshot.py`: `Reproduced payload for snapshot 'ps-dataset-20260930-v001' matches the committed manifest checksum; installed at data/raw/ps-dataset-20260930-v001/payload/property_listings_bangalore_residential_sale.csv.` followed by `No credential values were printed.`
+- *After a fresh `git clone` (`reproduce` mode, payloads absent, encrypted archive configured):*
+  - `export_snapshot.py`: `Restored payload for snapshot 'ps-dataset-20260930-v001' from encrypted archive; matches committed manifest checksum. Installed at data/raw/ps-dataset-20260930-v001/payload/property_listings_bangalore_residential_sale.csv. No production DB connection opened.`
   - `prepare_dataset.py`: `Reproduced payload for 'ps-dataset-20260930-v001-processed' matches the committed manifest checksum; installed at data/processed/ps-dataset-20260930-v001-processed/payload/bangalore_residential_sale_processed.csv.`
-- *Unit tests:* `Ran 17 tests ... OK`.
+- *Unit tests:* `Ran 21 tests ... OK`.
 
 **Actual experimental evidence (verified on `issue-2-research-dataset`):**
-- Live read-only Supabase extraction produced `1,737 rows x 39 fields` with
-  SHA-256 `a34117d4296fd83090cfd8647e86e278fc98b07e76ae764ce1d7b3fb3177d60f`,
-  matching `data/raw/ps-dataset-20260930-v001/manifest.yaml` byte-for-byte
-  in both `verify` and fresh-clone `reproduce` runs.
-- Deterministic preparation produced `1,735 rows x 19 fields` (2 dropped
-  null-price rows) with SHA-256
-  `384f48d29e69e7646ae364de0ff2f77457262e5fa38d9e9d0f68977af67b67ae`,
-  matching `data/processed/ps-dataset-20260930-v001-processed/manifest.yaml`
-  byte-for-byte in both `verify` and fresh-clone `reproduce` runs.
-- Both manifests record generator commit `2c9c207a18c825e177213b632469e9ed152f752d`.
-- Offline test suite (`tests/test_dataset_pipeline.py`) passed `17 / 17`
-  tests via both `unittest` and `pytest`.
+- Historical `2026-09-30` extraction produced `1,737 rows x 39 fields`
+  (SHA-256 `a34117d4296fd83090cfd8647e86e278fc98b07e76ae764ce1d7b3fb3177d60f`)
+  and `prepare_dataset.py` produced `1,735 rows x 19 fields` (2 dropped
+  null-price rows; SHA-256
+  `384f48d29e69e7646ae364de0ff2f77457262e5fa38d9e9d0f68977af67b67ae`).
+- Both committed manifests preserve historical generator commit
+  `2c9c207a18c825e177213b632469e9ed152f752d` unchanged.
+- `archive_snapshot.py store` and `verify` sealed the raw snapshot in an
+  owner-only (`0700`/`0600`) AES-256-GCM archive outside the repo, and
+  offline `reproduce` restored both raw and processed CSVs byte-for-byte
+  with zero production DB connection.
+- Calling `export_snapshot.connect_read_only()` against `.env`'s `postgres`
+  role fails closed (`SystemExit(1)`) because `postgres` holds DB-level
+  write/admin privileges, confirming the new DB-level read-only guard.
+- Offline test suite (`tests/test_dataset_pipeline.py`) passed `21 / 21`
+  tests via both `unittest` and `pytest`, and runs on GitHub Actions CI
+  (`.github/workflows/ci.yml`).
 
 ## 10. Academic concepts & references
 
-1. **Gebru, T., Morgenstern, J., Vecchione, B., Vaughan, J. W., Wallach, H., Daumé III, H., & Crawford, K. (2021).** Datasheets for Datasets. *Communications of the ACM*, 64(12), 86–92. `https://doi.org/10.1145/3458723` — motivates structured documentation of motivation, composition, collection process, preprocessing, and recommended uses.
-2. **Pushkarna, M., Zaldivar, A., & Kjartansson, O. (2022).** Data Cards: Purposeful and Transparent Dataset Documentation for Responsible AI. *Proceedings of the 2022 ACM Conference on Fairness, Accountability, and Transparency (FAccT '22)*, 1776–1826. `https://doi.org/10.1145/3531146.3533231` — guides the human-centred, decision-oriented structure of this Data Card.
-3. **Sambasivan, N., Kapania, S., Highfill, H., Akrong, D., Paritosh, P., & Aroyo, L. (2021).** "Everyone wants to do the model work, not the data work": Data Cascades in High-Stakes AI. *Proceedings of the 2021 CHI Conference on Human Factors in Computing Systems*, Article 39. `https://doi.org/10.1145/3411764.3445518` — explains why unexamined upstream ingestion quirks (such as bulk-load timestamps and null-target contradictions) cascade into downstream model failures.
-4. **Sweeney, L. (2002).** k-Anonymity: A Model for Protecting Privacy. *International Journal of Uncertainty, Fuzziness and Knowledge-Based Systems*, 10(5), 557–570. `https://doi.org/10.1142/S0218488502001648` — underpins why removing direct identifiers is insufficient when quasi-identifiers (coarsened coordinates, area, bedrooms, built area) can still single out rows.
-5. **Rubin, D. B. (1976).** Inference and Missing Data. *Biometrika*, 63(3), 581–592. `https://doi.org/10.1093/biomet/63.3.581` — defines MCAR, MAR, and MNAR mechanisms governing how `bathrooms`, `property_age`, and `facing` missingness must be modelled.
-6. **Rosen, S. (1974).** Hedonic Prices and Implicit Markets: Product Differentiation in Pure Competition. *Journal of Political Economy*, 82(1), 34–55. `https://doi.org/10.1086/260169` — classical hedonic price framework relating structural and spatial attributes to property prices.
-7. **Han, S., & Strange, W. C. (2015).** The Microstructure of Housing Markets: Search, Bargaining, and Brokerage. In *Handbook of Regional and Urban Economics* (Vol. 5, pp. 813–886). Elsevier. `https://doi.org/10.1016/B978-0-444-59531-7.00013-2` — explains the economic distinction between advertised asking prices and realised transaction prices.
-8. **Jacobs, A. Z., & Wallach, H. (2021).** Measurement and Fairness. *Proceedings of the 2021 ACM Conference on Fairness, Accountability, and Transparency (FAccT '21)*, 375–385. `https://doi.org/10.1145/3442188.3445901` — frames construct validity (asking price vs. market value) alongside **Pineau, J., et al. (2021)**, Improving Reproducibility in Machine Learning Research, *JMLR* 22(164), 1–20, which motivates deterministic checksums, pinned environments, and commit-SHA provenance.
+- [1] Timnit Gebru, Jamie Morgenstern, Briana Vecchione, Jennifer Wortman Vaughan, Hanna Wallach, Hal Daumé III, and Kate Crawford. 2021. Datasheets for Datasets. *Commun. ACM* 64, 12 (December 2021), 86–92. `https://doi.org/10.1145/3458723`
+- [2] Mahima Pushkarna, Andrew Zaldivar, and Oddur Kjartansson. 2022. Data Cards: Purposeful and Transparent Dataset Documentation for Responsible AI. In *Proc. ACM FAccT '22*, 1776–1826. `https://doi.org/10.1145/3531146.3533231`
+- [3] Nithya Sambasivan, Shivani Kapania, Hannah Highfill, Diana Akrong, Praveen Paritosh, and Lora M. Aroyo. 2021. "Everyone wants to do the model work, not the data work": Data Cascades in High-Stakes AI. In *Proc. ACM CHI '21*, Article 39. `https://doi.org/10.1145/3411764.3445518`
+- [4] Latanya Sweeney. 2002. k-Anonymity: A Model for Protecting Privacy. *Int. J. Uncertain. Fuzziness Knowl.-Based Syst.* 10, 5 (October 2002), 557–570. `https://doi.org/10.1142/S0218488502001648`
+- [5] Donald B. Rubin. 1976. Inference and Missing Data. *Biometrika* 63, 3 (December 1976), 581–592. `https://doi.org/10.1093/biomet/63.3.581`
+- [6] Sherwin Rosen. 1974. Hedonic Prices and Implicit Markets: Product Differentiation in Pure Competition. *J. Polit. Econ.* 82, 1 (January–February 1974), 34–55. `https://doi.org/10.1086/260169`
+- [7] Lu Han and William C. Strange. 2015. The Microstructure of Housing Markets: Search, Bargaining, and Brokerage. In *Handbook of Regional and Urban Economics*, Vol. 5, 813–886. `https://doi.org/10.1016/B978-0-444-59531-7.00013-2`
+- [8] Abigail Z. Jacobs and Hanna Wallach. 2021. Measurement and Fairness. In *Proc. ACM FAccT '21*, 375–385. `https://doi.org/10.1145/3442188.3445901`
+- [9] Joelle Pineau, Philippe Vincent-Lamarre, Koustuv Sinha, Vincent Larivière, Alina Beygelzimer, Florence d'Alché-Buc, Emily Fox, and Hugo Larochelle. 2021. Improving Reproducibility in Machine Learning Research (A Report from the NeurIPS 2019 Reproducibility Program). *J. Mach. Learn. Res.* 22, 164 (2021), 1–20. `https://jmlr.org/papers/v22/20-303.html`
 
 ## 11. What I learned
 
@@ -284,15 +332,17 @@ python3 -m unittest discover -s tests -v
 
 Think of the production database like a live hospital records room: you do
 not let researchers run experiments inside the records room itself. Instead,
-one locked, read-only "export window" (`export_snapshot.py`) copies out a
-dated, fixed slice of Bangalore residential-for-sale listings—leaving out
-phone numbers, names, and free-text descriptions—and seals it with a
-SHA-256 fingerprint (`manifest.yaml`). A second, completely offline script
-(`prepare_dataset.py`) then cleans units, rounds coordinates to a ~1.1 km
-grid, replaces database IDs with hashed `research_id`s, drops 2 rows with
-contradictory missing prices, and seals the modelling-ready CSV with its own
-fingerprint. Every future experiment reads only that sealed local file,
-never touching production.
+one locked, read-only "export window" (`export_snapshot.py`, verifying
+database-level read-only permissions) copies out a dated, fixed slice of
+Bangalore residential-for-sale listings—leaving out phone numbers, names,
+and free-text descriptions—and seals it with a SHA-256 fingerprint
+(`manifest.yaml`) plus an AES-256-GCM encrypted backup outside the public
+repo (`archive_snapshot.py`). A second, completely offline script
+(`prepare_dataset.py`) verifies that raw fingerprint, cleans units, rounds
+coordinates to a ~1.1 km grid, replaces database IDs with hashed
+`research_id`s, drops 2 rows with contradictory missing prices, and seals
+the modelling-ready CSV. Every future experiment reads only that sealed
+local file, never touching production.
 
 ### Core dataset lessons
 
@@ -323,10 +373,11 @@ never touching production.
   actually used for which property family without querying real data.
 - **A policy boundary is stronger when backed by automated checks.**
   Separating the export step from the preparation step is a binding
-  repository rule. Adding local AST and unit tests in
-  `tests/test_dataset_pipeline.py` turns that policy into a repeatable,
-  automated local check (while noting honestly that CI enforcement on
-  GitHub push is still future work).
+  repository rule. Backing it with offline AST/unit tests
+  (`tests/test_dataset_pipeline.py`), GitHub Actions CI
+  (`.github/workflows/ci.yml`), and database-level read-only role
+  verification (`verify_readonly_connection()`) turns policy into a
+  repeatable mechanical control.
 - **Reproducibility needs a counted, not silent, definition of "dropped."**
   The 2-row price anomaly could have been silently filtered by a `dropna()`
   and nobody would have noticed. Recording the count in the manifest and
@@ -335,21 +386,22 @@ never touching production.
 
 ### Relevance to the MSc Applied AI research paper
 
-- **Preventing Data Cascades (Sambasivan et al., 2021):** The bulk-load
-  discovery, zero-coverage enrichment tables, and contradictory price rows
-  provide concrete empirical evidence for the dissertation's data-centric AI
-  methodology section, showing how upstream data work prevents invalid
-  downstream claims.
+- **Preventing Data Cascades [3]:** The bulk-load discovery, zero-coverage
+  enrichment tables, and contradictory price rows provide concrete
+  empirical evidence for the dissertation's data-centric AI methodology
+  section, showing how upstream data work prevents invalid downstream
+  claims.
 - **Construct validity & target framing:** Explicitly separating
   `advertised_price_paise` from completed transaction price grounds the
   paper's problem formulation in hedonic pricing and housing-microstructure
-  literature (Rosen, 1974; Han & Strange, 2015; Jacobs & Wallach, 2021).
+  literature [6, 7, 8].
 - **Fixed benchmark for Issues #3–#17:** Freezing `ps-dataset-20260930-v001-processed`
-  gives every subsequent experiment (EDA, baseline ML, SHAP/local XAI,
-  counterfactual recourse, explanation robustness, neuro-symbolic rules,
-  synthetic fairness, and OOD safety) a shared, bit-exact, auditable
-  input—and pre-registers the external-validity boundaries that must appear
-  in the dissertation's limitations section.
+  (and preserving it in an encrypted vault [9]) gives every subsequent
+  experiment (EDA, baseline ML, SHAP/local XAI, counterfactual recourse,
+  explanation robustness, neuro-symbolic rules, synthetic fairness, and
+  OOD safety) a shared, bit-exact, auditable input—and pre-registers the
+  external-validity boundaries that must appear in the dissertation's
+  limitations section.
 
 ### Relevance to future PropertySignal applications
 

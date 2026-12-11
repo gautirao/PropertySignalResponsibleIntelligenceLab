@@ -14,16 +14,18 @@ pip install -r tools/dataset/requirements.txt
 python3 tools/dataset/export_snapshot.py
 ```
 
-This snapshot is **immutable**, but still reproducible from a fresh
-clone. `payload/...csv` is gitignored, so right after cloning this repo
-only `manifest.yaml` exists locally; running the command above in that
-state re-extracts from production and installs the result **only if its
-sha256 matches the checksum already committed in `manifest.yaml`** —
-it never rewrites the manifest. If both the manifest and payload already
-exist locally, the command instead just verifies the payload's checksum
-and exits without writing anything. See `tools/dataset/README.md` for
-the full create/verify/reproduce decision table, including
-`--allow-overwrite` (pre-finalisation iteration only).
+This snapshot is **immutable**, and reproducible without depending on
+mutable production data. `payload/...csv` is gitignored, so right after
+cloning this repo only `manifest.yaml` exists locally. When
+`RESEARCH_SNAPSHOT_ARCHIVE_DIR` and `RESEARCH_SNAPSHOT_ARCHIVE_KEY` point
+to the owner-only (`0700`/`0600`) AES-256-GCM archive, running
+`export_snapshot.py` restores the exact `v001` payload offline and
+verifies its SHA-256 against `manifest.yaml` with zero production DB
+access. Historical generator commit `2c9c207a18c825e177213b632469e9ed152f752d`
+remains recorded in `manifest.yaml`; subsequent commits harden
+overwrite prevention (`--allow-overwrite` removed), encrypted archiving,
+DB-level read-only verification, and offline CI. See
+`tools/dataset/README.md` for the full decision table.
 
 A fresh extraction against whatever production looks like *today* — as
 opposed to reproducing this exact snapshot — requires a **new** snapshot
@@ -57,8 +59,9 @@ separately versioned snapshot rather than a silent overwrite of this one.
 - Not a random or representative sample of "PropertySignal listings" in
   general — see the profiling report
   (`reports/ps-dataset-20260930-v001-profiling.md`) for a load-bearing
-  caveat: this cohort was created in a small number of bulk-load batches,
-  not through organic, independently-timed user listings.
+  caveat: all 1,737 rows share a single `created_at` batch timestamp
+  (`2026-07-02T20:27:06.444759Z`), with unverified pre-insert upstream
+  lineage, not organic user-submitted listings.
 
 ## Layout
 

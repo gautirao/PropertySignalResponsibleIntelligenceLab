@@ -3,16 +3,21 @@
 These tests never read `.env` and never connect to production Supabase.
 They verify:
   1. Architectural isolation (only `tools/dataset/export_snapshot.py` imports DB
-     drivers or references `SUPABASE_*` environment variables).
-  2. Read-only connection settings, SQL cohort predicate, and PII exclusions.
-  3. Snapshot immutability and fresh-clone reproducibility (`create` / `verify` /
-     `reproduce` state machine).
-  4. Data transformations, unit normalisation, pseudonymisation, and target
+     drivers or references `SUPABASE_DB_*` environment variables).
+  2. Session-level AND database-level read-only connection verification, SQL
+     cohort predicate, and PII exclusions.
+  3. Snapshot immutability (no `--allow-overwrite`, Git-HEAD finality guard),
+     pre-preparation raw checksum verification, and fresh-clone reproducibility.
+  4. Encrypted, access-controlled snapshot archive (`AES-256-GCM`, `0700`/`0600`
+     permissions, tamper rejection, and offline `reproduce` restoration).
+  5. Data transformations, unit normalisation, pseudonymisation, and target
      semantics (`advertised_price_paise`).
-  5. Consistency across committed manifests, schemas, and data dictionary.
+  6. Consistency across committed manifests, historical generator SHA
+     (`2c9c207`), schemas, and data dictionary.
 """
 
 import ast
+import base64
 import contextlib
 import hashlib
 import io
@@ -34,6 +39,7 @@ if str(DATASET_TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(DATASET_TOOLS_DIR))
 
 import _common  # noqa: E402
+import archive_snapshot  # noqa: E402
 import export_snapshot  # noqa: E402
 import prepare_dataset  # noqa: E402
 
@@ -67,13 +73,47 @@ FAKE_SUPABASE_ENV = {
     "SUPABASE_DB_HOST": "localhost",
     "SUPABASE_DB_PORT": "5432",
     "SUPABASE_DB_NAME": "postgres",
-    "SUPABASE_DB_USER": "readonly_user",
+    "SUPABASE_DB_USER": "supabase_read_only_user",
     "SUPABASE_DB_PASSWORD": "test-only-placeholder",
 }
+HISTORICAL_GENERATOR_SHA = "2c9c207a18c825e177213b632469e9ed152f752d"
+
+
+def _make_readonly_cursor(
+    tx_ro: str = "on",
+    role_flags=(False, False, False),
+    bad_privilege_query: str | None = None,
+):
+    """Build a mock DB cursor answering verify_readonly_connection() queries."""
+    cur = mock.MagicMock()
+    last_result = {"val": None}
+
+    def execute_side_effect(query, params=None):
+        q = " ".join(str(query).split()).lower()
+        if "show transaction_read_only" in q:
+            last_result["val"] = (tx_ro,)
+        elif "from pg_roles" in q:
+            last_result["val"] = role_flags
+        elif "has_table_privilege" in q:
+            if bad_privilege_query and params and params[0] == bad_privilege_query[0] and params[1] == bad_privilege_query[1]:
+                last_result["val"] = (True,)
+            else:
+                last_result["val"] = (False,)
+        elif "has_schema_privilege" in q:
+            if bad_privilege_query == ("public", "CREATE"):
+                last_result["val"] = (True,)
+            else:
+                last_result["val"] = (False,)
+        else:
+            last_result["val"] = None
+
+    cur.execute.side_effect = execute_side_effect
+    cur.fetchone.side_effect = lambda: last_result["val"]
+    return cur
 
 
 class TestArchitectureAndSecurityGuardrails(unittest.TestCase):
-    """Verify production-isolation, read-only SQL, and secret-protection rules."""
+    """Verify production-isolation, read-only SQL/roles, and secret-protection rules."""
 
     def test_only_exporter_imports_db_driver_or_reads_supabase_env(self) -> None:
         allowed_exporter = (DATASET_TOOLS_DIR / "export_snapshot.py").resolve()
@@ -118,8 +158,9 @@ class TestArchitectureAndSecurityGuardrails(unittest.TestCase):
                         f"{path.relative_to(REPO_ROOT)} must not reference SUPABASE_DB_* credentials",
                     )
 
-    def test_connect_read_only_enforces_ssl_and_readonly_session(self) -> None:
+    def test_connect_read_only_enforces_ssl_and_db_level_readonly(self) -> None:
         mock_conn = mock.MagicMock()
+        mock_conn.cursor.return_value = _make_readonly_cursor()
         with (
             mock.patch.dict(os.environ, FAKE_SUPABASE_ENV, clear=False),
             mock.patch.object(export_snapshot.psycopg2, "connect", return_value=mock_conn) as mock_connect,
@@ -131,12 +172,33 @@ class TestArchitectureAndSecurityGuardrails(unittest.TestCase):
             host="localhost",
             port="5432",
             dbname="postgres",
-            user="readonly_user",
+            user="supabase_read_only_user",
             password="test-only-placeholder",
             sslmode="require",
             connect_timeout=15,
         )
         mock_conn.set_session.assert_called_once_with(readonly=True, autocommit=True)
+
+    def test_connect_read_only_fails_closed_on_write_or_admin_privileges(self) -> None:
+        cases = [
+            ("tx_off", _make_readonly_cursor(tx_ro="off")),
+            ("superuser", _make_readonly_cursor(role_flags=(True, False, False))),
+            ("table_insert", _make_readonly_cursor(bad_privilege_query=("public.property_listings", "INSERT"))),
+            ("schema_create", _make_readonly_cursor(bad_privilege_query=("public", "CREATE"))),
+        ]
+        for label, cursor in cases:
+            with self.subTest(case=label):
+                mock_conn = mock.MagicMock()
+                mock_conn.cursor.return_value = cursor
+                with (
+                    mock.patch.dict(os.environ, FAKE_SUPABASE_ENV, clear=False),
+                    mock.patch.object(export_snapshot.psycopg2, "connect", return_value=mock_conn),
+                    contextlib.redirect_stderr(io.StringIO()),
+                ):
+                    with self.assertRaises(SystemExit) as ctx:
+                        export_snapshot.connect_read_only()
+                self.assertEqual(ctx.exception.code, 1)
+                mock_conn.close.assert_called_once()
 
     def test_cohort_sql_is_readonly_deterministic_and_excludes_pii(self) -> None:
         sql_lower = re.sub(r"\s+", " ", export_snapshot.COHORT_SQL).strip().lower()
@@ -150,11 +212,11 @@ class TestArchitectureAndSecurityGuardrails(unittest.TestCase):
             "join cities c on a.city_id = c.id",
             "lower(c.name) = 'bangalore'",
             "pl.listing_purpose = 'sale'",
-            "pl.status = 'LIVE'".lower(),
+            "pl.status = 'live'",
             "pl.archived_at is null",
             "pl.is_duplicate = false",
             "pl.is_valid = true",
-            "pl.listing_family = 'RESIDENTIAL'".lower(),
+            "pl.listing_family = 'residential'",
             "order by pl.id",
         ]
         for fragment in required_fragments:
@@ -167,6 +229,7 @@ class TestArchitectureAndSecurityGuardrails(unittest.TestCase):
         ignored_paths = [
             ".env",
             ".env.local",
+            "archive.csv.enc",
             f"data/raw/{_common.SNAPSHOT_ID}/payload/test.csv",
             f"data/processed/{_common.SNAPSHOT_ID}-processed/payload/test.csv",
         ]
@@ -206,13 +269,17 @@ class TestArchitectureAndSecurityGuardrails(unittest.TestCase):
             if not stripped or stripped.startswith("#"):
                 continue
             key, _, value = stripped.partition("=")
-            self.assertTrue(key.startswith("SUPABASE_"))
+            self.assertTrue(
+                key.startswith("SUPABASE_") or key.startswith("RESEARCH_SNAPSHOT_ARCHIVE_"),
+                f"Unexpected key in .env.example: {key}",
+            )
             self.assertEqual(value, "", f".env.example key {key} must have an empty placeholder")
 
         secret_patterns = [
             re.compile(r"postgres(?:ql)?://\S+:\S+@"),
             re.compile(r"eyJhbGci[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+"),
-            re.compile(r"SUPABASE_DB_PASSWORD\s*=\s*\S+"),
+            re.compile(r"SUPABASE_DB_PASSWORD[ \t]*=[ \t]*\S+"),
+            re.compile(r"RESEARCH_SNAPSHOT_ARCHIVE_KEY[ \t]*=[ \t]*\S+"),
         ]
         for rel in tracked_files:
             if rel.startswith("tests/"):
@@ -226,7 +293,7 @@ class TestArchitectureAndSecurityGuardrails(unittest.TestCase):
 
 
 class TestCommonHelpers(unittest.TestCase):
-    """Verify shared checksum, manifest, and snapshot-action helpers."""
+    """Verify shared checksum, manifest, dotenv, and snapshot-immutability helpers."""
 
     def test_sha256_file(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -247,25 +314,108 @@ class TestCommonHelpers(unittest.TestCase):
             with self.assertRaises(ValueError):
                 _common.read_manifest_checksum(missing_manifest)
 
-    def test_snapshot_action_states(self) -> None:
+    def test_snapshot_action_states_and_git_finality_guard(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             base = Path(tmpdir)
             manifest = base / "manifest.yaml"
             payload = base / "payload.csv"
 
-            # No manifest -> create (regardless of allow_overwrite)
-            self.assertEqual(_common.snapshot_action(manifest, payload, False), "create")
-            self.assertEqual(_common.snapshot_action(manifest, payload, True), "create")
+            # Outside repo / not committed -> create
+            self.assertEqual(_common.snapshot_action(manifest, payload), "create")
 
-            # Manifest exists, payload missing -> reproduce (unless allow_overwrite)
+            # Manifest exists, payload missing -> reproduce
             manifest.write_text("sha256: deadbeef\n", encoding="utf-8")
-            self.assertEqual(_common.snapshot_action(manifest, payload, False), "reproduce")
-            self.assertEqual(_common.snapshot_action(manifest, payload, True), "create")
+            self.assertEqual(_common.snapshot_action(manifest, payload), "reproduce")
 
-            # Manifest and payload both exist -> verify (unless allow_overwrite)
+            # Manifest and payload both exist -> verify
             payload.write_text("x\n", encoding="utf-8")
-            self.assertEqual(_common.snapshot_action(manifest, payload, False), "verify")
-            self.assertEqual(_common.snapshot_action(manifest, payload, True), "create")
+            self.assertEqual(_common.snapshot_action(manifest, payload), "verify")
+
+            # Finalised in Git HEAD -> refuse "create" even if manifest missing locally
+            with mock.patch.object(_common, "is_finalised_in_git", return_value=True):
+                missing_manifest = base / "missing_manifest.yaml"
+                with self.assertRaises(RuntimeError):
+                    _common.snapshot_action(missing_manifest, payload)
+
+    def test_allow_overwrite_cli_flag_removed(self) -> None:
+        for script_main in (export_snapshot.main, prepare_dataset.main):
+            with (
+                mock.patch.object(sys, "argv", ["script.py", "--allow-overwrite"]),
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                with self.assertRaises(SystemExit) as ctx:
+                    script_main()
+                self.assertNotEqual(ctx.exception.code, 0)
+
+
+class TestEncryptedArchive(unittest.TestCase):
+    """Verify AES-256-GCM snapshot archiving, permissions, and tamper rejection."""
+
+    def test_store_verify_restore_roundtrip_and_tamper_detection(self) -> None:
+        raw_key = base64.urlsafe_b64encode(b"0123456789abcdef0123456789abcdef").decode("ascii")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = Path(tmpdir)
+            manifest = base / "manifest.yaml"
+            payload = base / "payload" / "raw.csv"
+            restored = base / "restored" / "raw.csv"
+            archive_dir = base / "vault"
+            payload.parent.mkdir(parents=True, exist_ok=True)
+            payload.write_bytes(b"id,price_paise\r\n1,1500000000\r\n")
+            sha = _common.sha256_file(payload)
+            manifest.write_text(f"snapshot_id: snap-1\npayload:\n  sha256: {sha}\n", encoding="utf-8")
+
+            enc_path = archive_snapshot.store_raw_snapshot(
+                "snap-1", manifest, payload, archive_dir, raw_key
+            )
+            self.assertTrue(enc_path.exists())
+            if os.name == "posix":
+                self.assertEqual(os.stat(archive_dir).st_mode & 0o077, 0)
+                self.assertEqual(os.stat(enc_path).st_mode & 0o077, 0)
+
+            self.assertEqual(
+                archive_snapshot.verify_raw_archive("snap-1", manifest, archive_dir, raw_key),
+                sha,
+            )
+
+            # Second store call must not overwrite existing archive
+            with contextlib.redirect_stdout(io.StringIO()):
+                archive_snapshot.store_raw_snapshot("snap-1", manifest, payload, archive_dir, raw_key)
+
+            # Restore to fresh path
+            archive_snapshot.restore_raw_snapshot("snap-1", manifest, restored, archive_dir, raw_key)
+            self.assertEqual(restored.read_bytes(), payload.read_bytes())
+
+            # Wrong AAD (mismatched snapshot_id) fails authentication
+            with self.assertRaises(SystemExit):
+                archive_snapshot.verify_raw_archive("snap-other", manifest, archive_dir, raw_key)
+
+            # Tampered ciphertext fails authentication
+            tampered = bytearray(enc_path.read_bytes())
+            tampered[-1] ^= 0xFF
+            enc_path.write_bytes(bytes(tampered))
+            with self.assertRaises(SystemExit):
+                archive_snapshot.verify_raw_archive("snap-1", manifest, archive_dir, raw_key)
+
+    def test_archive_rejects_repo_path_and_open_permissions(self) -> None:
+        with self.assertRaises(SystemExit):
+            archive_snapshot.resolve_archive_dir(str(REPO_ROOT / "data" / "archive"))
+
+        if os.name == "posix":
+            raw_key = base64.urlsafe_b64encode(b"0123456789abcdef0123456789abcdef").decode("ascii")
+            with tempfile.TemporaryDirectory() as tmpdir:
+                base = Path(tmpdir)
+                manifest = base / "manifest.yaml"
+                payload = base / "raw.csv"
+                archive_dir = base / "vault"
+                payload.write_bytes(b"id\n1\n")
+                sha = _common.sha256_file(payload)
+                manifest.write_text(f"payload:\n  sha256: {sha}\n", encoding="utf-8")
+                enc_path = archive_snapshot.store_raw_snapshot(
+                    "snap-perm", manifest, payload, archive_dir, raw_key
+                )
+                os.chmod(enc_path, 0o644)
+                with self.assertRaises(SystemExit):
+                    archive_snapshot.verify_raw_archive("snap-perm", manifest, archive_dir, raw_key)
 
 
 class TestExporterOfflineStates(unittest.TestCase):
@@ -291,33 +441,37 @@ class TestExporterOfflineStates(unittest.TestCase):
         self.assertNotIn(canary, stderr_buf.getvalue())
         self.assertNotIn(canary, stdout_buf.getvalue())
 
-    def test_load_dotenv_if_present(self) -> None:
+    def test_load_dotenv_if_present_filters_allowed_keys_only(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             env_file = Path(tmpdir) / ".env"
             env_file.write_text(
                 "# Comment line\n"
                 "\n"
-                "TEST_KEY_ONE='alpha'\n"
-                'TEST_KEY_TWO="beta"\n'
-                "TEST_KEY_EXISTING=from_file\n",
+                "SUPABASE_DB_HOST='db.example.local'\n"
+                'RESEARCH_SNAPSHOT_ARCHIVE_DIR="/tmp/vault"\n'
+                "UNRELATED_KEY=should_not_load\n"
+                "SUPABASE_DB_PORT=9999\n",
                 encoding="utf-8",
             )
-            with mock.patch.dict(os.environ, {"TEST_KEY_EXISTING": "already_set"}, clear=True):
+            with mock.patch.dict(os.environ, {"SUPABASE_DB_PORT": "5432"}, clear=True):
                 export_snapshot.load_dotenv_if_present(env_file)
-                self.assertEqual(os.environ["TEST_KEY_ONE"], "alpha")
-                self.assertEqual(os.environ["TEST_KEY_TWO"], "beta")
-                self.assertEqual(os.environ["TEST_KEY_EXISTING"], "already_set")
+                self.assertEqual(os.environ["SUPABASE_DB_HOST"], "db.example.local")
+                self.assertEqual(os.environ["RESEARCH_SNAPSHOT_ARCHIVE_DIR"], "/tmp/vault")
+                self.assertEqual(os.environ["SUPABASE_DB_PORT"], "5432")
+                self.assertNotIn("UNRELATED_KEY", os.environ)
 
-    def test_verify_and_reproduce_modes(self) -> None:
+    def test_verify_and_reproduce_modes_including_archive_restore(self) -> None:
+        raw_key = base64.urlsafe_b64encode(b"0123456789abcdef0123456789abcdef").decode("ascii")
         with tempfile.TemporaryDirectory() as tmpdir:
             base = Path(tmpdir)
             manifest = base / "manifest.yaml"
             payload = base / "payload" / "raw.csv"
+            archive_dir = base / "external_vault"
             payload.parent.mkdir(parents=True, exist_ok=True)
 
             export_snapshot.write_payload_csv(payload, ["id", "price_paise"], [("1", "1000000")])
             expected_sha = _common.sha256_file(payload)
-            manifest_text = f"snapshot_id: test\npayload:\n  sha256: {expected_sha}\n"
+            manifest_text = f"snapshot_id: {_common.SNAPSHOT_ID}\npayload:\n  sha256: {expected_sha}\n"
             manifest.write_text(manifest_text, encoding="utf-8")
 
             # 1. Verify success
@@ -333,7 +487,30 @@ class TestExporterOfflineStates(unittest.TestCase):
             mock_extract.assert_not_called()
             self.assertEqual(manifest.read_text(encoding="utf-8"), manifest_text)
 
-            # 2. Verify detects corrupted payload without overwriting
+            # 2. Reproduce prefers encrypted archive when configured (zero DB calls)
+            archive_snapshot.store_raw_snapshot(
+                _common.SNAPSHOT_ID, manifest, payload, archive_dir, raw_key
+            )
+            payload.unlink()
+            archive_env = {
+                "RESEARCH_SNAPSHOT_ARCHIVE_DIR": str(archive_dir),
+                "RESEARCH_SNAPSHOT_ARCHIVE_KEY": raw_key,
+            }
+            with (
+                mock.patch.dict(os.environ, archive_env, clear=True),
+                mock.patch.object(export_snapshot, "REPO_ROOT", base),
+                mock.patch.object(export_snapshot, "MANIFEST_PATH", manifest),
+                mock.patch.object(export_snapshot, "PAYLOAD_PATH", payload),
+                mock.patch.object(export_snapshot, "run_extraction") as mock_extract,
+                mock.patch.object(sys, "argv", ["export_snapshot.py", "--env-file", str(base / "no.env")]),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                export_snapshot.main()
+            mock_extract.assert_not_called()
+            self.assertTrue(payload.exists())
+            self.assertEqual(_common.sha256_file(payload), expected_sha)
+
+            # 3. Verify detects corrupted payload without overwriting
             payload.write_text("corrupted\n", encoding="utf-8")
             with (
                 mock.patch.object(export_snapshot, "REPO_ROOT", base),
@@ -347,7 +524,7 @@ class TestExporterOfflineStates(unittest.TestCase):
             self.assertEqual(ctx.exception.code, 1)
             self.assertEqual(payload.read_text(encoding="utf-8"), "corrupted\n")
 
-            # 3. Reproduce succeeds when payload is absent and extraction matches checksum
+            # 4. Fallback DB reproduce succeeds when archive absent and extraction matches checksum
             payload.unlink()
             with (
                 mock.patch.dict(os.environ, FAKE_SUPABASE_ENV, clear=True),
@@ -367,7 +544,7 @@ class TestExporterOfflineStates(unittest.TestCase):
             self.assertEqual(_common.sha256_file(payload), expected_sha)
             self.assertEqual(manifest.read_text(encoding="utf-8"), manifest_text)
 
-            # 4. Reproduce fails loudly on checksum mismatch and cleans up .tmp
+            # 5. Fallback DB reproduce fails loudly on checksum mismatch and cleans up .tmp
             payload.unlink()
             with (
                 mock.patch.dict(os.environ, FAKE_SUPABASE_ENV, clear=True),
@@ -391,7 +568,7 @@ class TestExporterOfflineStates(unittest.TestCase):
 
 
 class TestPrepareDatasetTransformations(unittest.TestCase):
-    """Verify preparation logic, unit conversion, pseudonymisation, and immutability."""
+    """Verify preparation logic, raw checksum check, unit conversion, and immutability."""
 
     def test_research_id_pseudonymisation(self) -> None:
         rid1 = prepare_dataset.research_id("row-abc-123")
@@ -542,9 +719,10 @@ class TestPrepareDatasetTransformations(unittest.TestCase):
             places=5,
         )
 
-    def test_prepare_verify_and_reproduce_modes(self) -> None:
+    def test_prepare_verifies_raw_checksum_and_reproduce_modes(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             base = Path(tmpdir)
+            raw_manifest = base / "raw_manifest.yaml"
             raw_csv = base / "raw.csv"
             processed_csv = base / "processed" / "out.csv"
             manifest = base / "manifest.yaml"
@@ -576,11 +754,13 @@ class TestPrepareDatasetTransformations(unittest.TestCase):
                     }
                 ]
             )
-            raw_df.to_csv(raw_csv, index=False)
+            raw_df.to_csv(raw_csv, index=False, lineterminator="\n")
+            raw_sha = _common.sha256_file(raw_csv)
+            raw_manifest.write_text(f"snapshot_id: test\npayload:\n  sha256: {raw_sha}\n", encoding="utf-8")
 
             expected_df, _ = prepare_dataset.build_processed(pd.read_csv(raw_csv, dtype={"id": str}))
             processed_csv.parent.mkdir(parents=True, exist_ok=True)
-            expected_df.to_csv(processed_csv, index=False)
+            expected_df.to_csv(processed_csv, index=False, lineterminator="\n")
             expected_sha = _common.sha256_file(processed_csv)
             manifest_text = f"processed_id: test\npayload:\n  sha256: {expected_sha}\n"
             manifest.write_text(manifest_text, encoding="utf-8")
@@ -588,6 +768,7 @@ class TestPrepareDatasetTransformations(unittest.TestCase):
             # 1. Verify success
             with (
                 mock.patch.object(prepare_dataset, "REPO_ROOT", base),
+                mock.patch.object(prepare_dataset, "RAW_MANIFEST", raw_manifest),
                 mock.patch.object(prepare_dataset, "RAW_PAYLOAD", raw_csv),
                 mock.patch.object(prepare_dataset, "PROCESSED_PAYLOAD", processed_csv),
                 mock.patch.object(prepare_dataset, "MANIFEST_PATH", manifest),
@@ -600,6 +781,7 @@ class TestPrepareDatasetTransformations(unittest.TestCase):
             processed_csv.unlink()
             with (
                 mock.patch.object(prepare_dataset, "REPO_ROOT", base),
+                mock.patch.object(prepare_dataset, "RAW_MANIFEST", raw_manifest),
                 mock.patch.object(prepare_dataset, "RAW_PAYLOAD", raw_csv),
                 mock.patch.object(prepare_dataset, "PROCESSED_PAYLOAD", processed_csv),
                 mock.patch.object(prepare_dataset, "MANIFEST_PATH", manifest),
@@ -611,11 +793,29 @@ class TestPrepareDatasetTransformations(unittest.TestCase):
             self.assertEqual(_common.sha256_file(processed_csv), expected_sha)
             self.assertEqual(manifest.read_text(encoding="utf-8"), manifest_text)
 
-            # 3. Reproduce fails on checksum mismatch (raw changed)
+            # 3. Raw input checksum mismatch aborts preparation before reading CSV
             processed_csv.unlink()
+            raw_manifest.write_text("snapshot_id: test\npayload:\n  sha256: 0000badrawsha\n", encoding="utf-8")
+            with (
+                mock.patch.object(prepare_dataset, "REPO_ROOT", base),
+                mock.patch.object(prepare_dataset, "RAW_MANIFEST", raw_manifest),
+                mock.patch.object(prepare_dataset, "RAW_PAYLOAD", raw_csv),
+                mock.patch.object(prepare_dataset, "PROCESSED_PAYLOAD", processed_csv),
+                mock.patch.object(prepare_dataset, "MANIFEST_PATH", manifest),
+                mock.patch.object(sys, "argv", ["prepare_dataset.py"]),
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                with self.assertRaises(SystemExit) as ctx:
+                    prepare_dataset.main()
+            self.assertEqual(ctx.exception.code, 1)
+            self.assertFalse(processed_csv.exists())
+
+            # 4. Reproduce fails on processed checksum mismatch and cleans up .tmp
+            raw_manifest.write_text(f"snapshot_id: test\npayload:\n  sha256: {raw_sha}\n", encoding="utf-8")
             manifest.write_text("processed_id: test\npayload:\n  sha256: 0000deadbeef\n", encoding="utf-8")
             with (
                 mock.patch.object(prepare_dataset, "REPO_ROOT", base),
+                mock.patch.object(prepare_dataset, "RAW_MANIFEST", raw_manifest),
                 mock.patch.object(prepare_dataset, "RAW_PAYLOAD", raw_csv),
                 mock.patch.object(prepare_dataset, "PROCESSED_PAYLOAD", processed_csv),
                 mock.patch.object(prepare_dataset, "MANIFEST_PATH", manifest),
@@ -630,29 +830,21 @@ class TestPrepareDatasetTransformations(unittest.TestCase):
 
 
 class TestCommittedArtefactConsistency(unittest.TestCase):
-    """Verify committed manifests, schemas, and data dictionary agree."""
+    """Verify committed manifests, historical generator SHA, schemas, and dictionary agree."""
 
-    def test_manifests_record_exact_generator_commit_sha(self) -> None:
-        generator_sha = subprocess.check_output(
-            [
-                "git",
-                "log",
-                "-1",
-                "--format=%H",
-                "--",
-                "tools/dataset/_common.py",
-                "tools/dataset/export_snapshot.py",
-                "tools/dataset/prepare_dataset.py",
-            ],
+    def test_manifests_record_historical_generator_commit_sha(self) -> None:
+        is_ancestor = subprocess.run(
+            ["git", "merge-base", "--is-ancestor", HISTORICAL_GENERATOR_SHA, "HEAD"],
             cwd=REPO_ROOT,
-            text=True,
-        ).strip()
+            check=False,
+        )
+        self.assertEqual(is_ancestor.returncode, 0)
 
         for manifest_path in (export_snapshot.MANIFEST_PATH, prepare_dataset.MANIFEST_PATH):
             text = manifest_path.read_text(encoding="utf-8")
             match = re.search(r"code_commit_sha:\s*([0-9a-f]{40})", text)
             self.assertIsNotNone(match, f"Missing code_commit_sha in {manifest_path}")
-            self.assertEqual(match.group(1), generator_sha)
+            self.assertEqual(match.group(1), HISTORICAL_GENERATOR_SHA)
 
     def test_committed_manifests_schemas_and_data_dictionary_align(self) -> None:
         raw_schema = json.loads(

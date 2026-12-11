@@ -3,9 +3,9 @@
 
 This script has NO production database access and must never gain any —
 see `governance/research-principles.md` (principle 1) and
-`tools/dataset/README.md`. It only reads the raw snapshot CSV written by
-`tools/dataset/export_snapshot.py` and writes a cleaned, minimised,
-research-ready dataset to `data/processed/`.
+`tools/dataset/README.md`. It verifies the raw snapshot CSV against its
+committed raw manifest checksum before reading, and writes a cleaned,
+minimised, research-ready dataset to `data/processed/`.
 
 Transformations applied (see governance/data-dictionary-v1.md for the
 full field-by-field rationale):
@@ -31,8 +31,8 @@ full field-by-field rationale):
     carrying dead columns into modelling code;
   - keeps `seller_type` / `trust_tier` / `created_at` / `updated_at` as
     `provenance_*` columns — explicitly NOT default predictive features,
-    because in this cohort they are constant or bulk-load artefacts, not a
-    natural distribution (see the profiling report).
+    because in this cohort they are constant or single-batch ingestion
+    metadata, not a natural distribution (see the profiling report).
 
 Run:
     python3 tools/dataset/prepare_dataset.py
@@ -55,6 +55,7 @@ from _common import (
 )
 
 RAW_DIR = REPO_ROOT / "data" / "raw" / SNAPSHOT_ID
+RAW_MANIFEST = RAW_DIR / "manifest.yaml"
 RAW_PAYLOAD = RAW_DIR / "payload" / "property_listings_bangalore_residential_sale.csv"
 
 PROCESSED_ID = f"{SNAPSHOT_ID}-processed"
@@ -79,6 +80,29 @@ def built_area_to_sqft(row) -> float:
     if unit == "sqm":
         return float(row["built_area"]) * SQM_TO_SQFT
     raise ValueError(f"Unrecognised built_area_unit: {unit_value!r} — inspect before extending this mapping.")
+
+
+def verify_raw_input(raw_manifest: Path, raw_payload: Path) -> None:
+    """Verify the raw input CSV exists and matches its committed raw manifest SHA-256."""
+    if not raw_manifest.exists():
+        print(f"ERROR: raw manifest not found at {raw_manifest}.", file=sys.stderr)
+        sys.exit(1)
+    if not raw_payload.exists():
+        print(
+            f"ERROR: raw snapshot not found at {raw_payload}. "
+            "Restore or export the raw snapshot first via tools/dataset/export_snapshot.py.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    expected = read_manifest_checksum(raw_manifest)
+    actual = sha256_file(raw_payload)
+    if actual != expected:
+        print(
+            f"ERROR: raw snapshot {raw_payload} has sha256 {actual}, which does not "
+            f"match {raw_manifest} ({expected}). Aborting preparation.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
 
 
 PROCESSED_COLUMNS = [
@@ -131,18 +155,17 @@ def build_processed(raw: pd.DataFrame):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
-        "--allow-overwrite",
-        action="store_true",
-        help="Overwrite this processed dataset id's existing payload/manifest. Only for "
-        "iterating before it is committed as final — never use on an already-finalised "
-        "processed dataset; take a new snapshot id instead.",
-    )
-    args = parser.parse_args()
+    parser.parse_args()
 
-    action = snapshot_action(MANIFEST_PATH, PROCESSED_PAYLOAD, args.allow_overwrite)
+    try:
+        action = snapshot_action(MANIFEST_PATH, PROCESSED_PAYLOAD)
+    except RuntimeError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        sys.exit(1)
 
     if action == "verify":
+        if RAW_PAYLOAD.exists():
+            verify_raw_input(RAW_MANIFEST, RAW_PAYLOAD)
         actual = sha256_file(PROCESSED_PAYLOAD)
         recorded = read_manifest_checksum(MANIFEST_PATH)
         if actual == recorded:
@@ -160,12 +183,7 @@ def main():
         )
         sys.exit(1)
 
-    if not RAW_PAYLOAD.exists():
-        raise SystemExit(
-            f"Raw snapshot not found at {RAW_PAYLOAD}. "
-            "Run tools/dataset/export_snapshot.py first (requires SUPABASE_* credentials)."
-        )
-
+    verify_raw_input(RAW_MANIFEST, RAW_PAYLOAD)
     raw = pd.read_csv(RAW_PAYLOAD, dtype={"id": str})
     raw_row_count = len(raw)
 
@@ -177,7 +195,7 @@ def main():
         processed, _dropped_price = build_processed(raw)
         tmp_path = PROCESSED_PAYLOAD.with_suffix(".tmp")
         PROCESSED_PAYLOAD.parent.mkdir(parents=True, exist_ok=True)
-        processed.to_csv(tmp_path, index=False)
+        processed.to_csv(tmp_path, index=False, lineterminator="\n")
         actual = sha256_file(tmp_path)
         recorded = read_manifest_checksum(MANIFEST_PATH)
         if actual != recorded:
@@ -197,12 +215,11 @@ def main():
         )
         return
 
-    # action == "create": no manifest exists yet for this id, or
-    # --allow-overwrite was passed for pre-finalisation iteration.
+    # action == "create": no manifest exists on disk or in Git HEAD.
     processed, dropped_price = build_processed(raw)
 
     PROCESSED_PAYLOAD.parent.mkdir(parents=True, exist_ok=True)
-    processed.to_csv(PROCESSED_PAYLOAD, index=False)
+    processed.to_csv(PROCESSED_PAYLOAD, index=False, lineterminator="\n")
 
     checksum = sha256_file(PROCESSED_PAYLOAD)
     processed_at = datetime.now(timezone.utc)
@@ -233,7 +250,7 @@ payload:
   format: csv
   sha256: {checksum}
 """
-    MANIFEST_PATH.write_text(manifest)
+    MANIFEST_PATH.write_text(manifest, encoding="utf-8")
 
     print(f"Raw rows: {raw_row_count}; dropped (no usable price target): {len(dropped_price)}; processed rows: {len(processed)}")
     print(f"Wrote {PROCESSED_PAYLOAD.relative_to(REPO_ROOT)}")

@@ -38,7 +38,7 @@
     {"name": "trust_tier", "type": "string", "source": "property_listings.trust_tier", "notes": "Constant 'D' for 100% of this cohort — same caveat as seller_type."},
     {"name": "quality_score", "type": "smallint", "source": "property_listings.quality_score", "notes": "Always NULL for this cohort (never computed)."},
     {"name": "created_at", "type": "timestamp", "source": "property_listings.created_at", "notes": "All 1737 rows share the exact same timestamp (2026-07-02T20:27:06.444759Z) — a bulk-load artefact, not an organic listing-creation time. Do not use as a listing-age feature."},
-    {"name": "updated_at", "type": "timestamp", "source": "property_listings.updated_at", "notes": "Spans a few hours after created_at (bulk-load + resolution pass), not organic update activity."},
+    {"name": "updated_at", "type": "timestamp", "source": "property_listings.updated_at", "notes": "Spans ~5.6 hours after created_at (post-insert batch updates; exact upstream job unverified from DB tables), not organic update activity."},
     {"name": "first_published_at", "type": "timestamp", "source": "property_listings.first_published_at", "notes": "Always NULL for this cohort."},
     {"name": "last_live_at", "type": "timestamp", "source": "property_listings.last_live_at", "notes": "Always NULL for this cohort (0/1737 populated)."},
     {"name": "status_changed_at", "type": "timestamp", "source": "property_listings.status_changed_at", "notes": "Always NULL for this cohort (0/1737 populated)."}
