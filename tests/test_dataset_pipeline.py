@@ -400,16 +400,23 @@ class TestEncryptedArchive(unittest.TestCase):
         with self.assertRaises(SystemExit):
             archive_snapshot.resolve_archive_dir(str(REPO_ROOT / "data" / "archive"))
 
-        if os.name == "posix":
-            raw_key = base64.urlsafe_b64encode(b"0123456789abcdef0123456789abcdef").decode("ascii")
-            with tempfile.TemporaryDirectory() as tmpdir:
-                base = Path(tmpdir)
-                manifest = base / "manifest.yaml"
-                payload = base / "raw.csv"
+        raw_key = base64.urlsafe_b64encode(b"0123456789abcdef0123456789abcdef").decode("ascii")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = Path(tmpdir)
+            manifest = base / "manifest.yaml"
+            payload = base / "raw.csv"
+            missing_dir = base / "does-not-exist"
+            payload.write_bytes(b"id\n1\n")
+            sha = _common.sha256_file(payload)
+            manifest.write_text(f"payload:\n  sha256: {sha}\n", encoding="utf-8")
+
+            with self.assertRaises(SystemExit):
+                archive_snapshot.verify_raw_archive("snap-missing", manifest, missing_dir, raw_key)
+            with self.assertRaises(SystemExit):
+                archive_snapshot.restore_raw_snapshot("snap-missing", manifest, base / "out.csv", missing_dir, raw_key)
+
+            if os.name == "posix":
                 archive_dir = base / "vault"
-                payload.write_bytes(b"id\n1\n")
-                sha = _common.sha256_file(payload)
-                manifest.write_text(f"payload:\n  sha256: {sha}\n", encoding="utf-8")
                 enc_path = archive_snapshot.store_raw_snapshot(
                     "snap-perm", manifest, payload, archive_dir, raw_key
                 )

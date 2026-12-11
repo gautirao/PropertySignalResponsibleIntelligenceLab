@@ -96,6 +96,8 @@ def _aad_for(snapshot_id: str, expected_sha256: str) -> bytes:
 
 
 def _decrypt_to_bytes(enc_path: Path, archive_dir: Path, snapshot_id: str, expected_sha256: str, raw_key: str) -> bytes:
+    if not archive_dir.exists():
+        raise SystemExit(f"ERROR: archive directory not found at {archive_dir}.")
     _check_private_mode(archive_dir, "archive directory")
     if not enc_path.exists():
         raise SystemExit(f"ERROR: encrypted archive not found at {enc_path}.")
