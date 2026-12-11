@@ -10,6 +10,12 @@ rather than just ML-accuracy-aware.
 - `research-principles.md` — the binding rules every experiment must
   follow (no production DB access, no protected-attribute inference,
   versioned snapshots, reproducibility, etc.).
+- `data-card-v1.md` — provenance, target semantics, minimisation,
+  known biases, academic framing, and reproducibility evidence for
+  `ps-dataset-20260930-v001`.
+- `data-dictionary-v1.md` — field-level specification (unit, source,
+  transformation, null semantics, and research purpose) for
+  `ps-dataset-20260930-v001-processed`.
 
 These three documents should be readable and understandable by someone
 who has never opened the code — that's the point. If an experiment's

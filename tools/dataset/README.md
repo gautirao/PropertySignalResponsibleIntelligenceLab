@@ -44,7 +44,20 @@ python3 tools/dataset/export_snapshot.py
 
 # 2. preparation — no credentials needed, reads the raw snapshot from disk
 python3 tools/dataset/prepare_dataset.py
+
+# 3. offline guardrail and transformation tests — no credentials or DB access
+python3 -m unittest discover -s tests -v
 ```
+
+### Expected outputs
+
+- When payloads already exist locally (`verify` mode):
+  - `export_snapshot.py`: `Snapshot 'ps-dataset-20260930-v001' already taken; existing payload checksum matches the committed manifest. Nothing to do.`
+  - `prepare_dataset.py`: `Processed dataset 'ps-dataset-20260930-v001-processed' already built; existing payload checksum matches the committed manifest. Nothing to do.`
+- On a fresh clone (`reproduce` mode, payloads absent):
+  - `export_snapshot.py`: `Reproduced payload for snapshot 'ps-dataset-20260930-v001' matches the committed manifest checksum; installed at data/raw/ps-dataset-20260930-v001/payload/property_listings_bangalore_residential_sale.csv.` and `No credential values were printed.`
+  - `prepare_dataset.py`: `Reproduced payload for 'ps-dataset-20260930-v001-processed' matches the committed manifest checksum; installed at data/processed/ps-dataset-20260930-v001-processed/payload/bangalore_residential_sale_processed.csv.`
+- Offline tests: `Ran 17 tests ... OK`.
 
 ## Snapshots are immutable — but still reproducible from a fresh clone
 
@@ -79,14 +92,13 @@ dated/versioned id (e.g. `ps-dataset-20261015-v002`) and run without
   never silently fall back to another data source.
 - **`prepare_dataset.py` must never import `psycopg2` or open a database
   connection.** This is a binding repository rule (see
-  `governance/research-principles.md` principle 1), not something the
-  language or this repo's tooling currently enforces mechanically — there
-  is no test, lint rule, or CI check yet that would fail if a future edit
-  violated it. Treat any change to `prepare_dataset.py` that touches
-  connections or credentials as a rule violation to flag in review, not
-  something a script will catch for you. If a future change genuinely
-  needs production data, that data belongs in `export_snapshot.py`
-  instead.
+  `governance/research-principles.md` principle 1), verified locally by
+  AST static checks in `tests/test_dataset_pipeline.py` and enforced by
+  code review (note: there is no GitHub Actions CI workflow running on
+  push yet). Treat any change to `prepare_dataset.py` that touches
+  connections or credentials as a rule violation to flag in review. If a
+  future change genuinely needs production data, that data belongs in
+  `export_snapshot.py` instead.
 - Nothing under `experiments/`, `research/`, or `demo/` may import from
   this directory's database-connecting code; they consume only the
   versioned snapshots these scripts produce.

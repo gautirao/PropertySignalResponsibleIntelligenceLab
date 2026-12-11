@@ -69,7 +69,7 @@ sale/LIVE/valid/non-duplicate/non-archived population.)
 property types appear in this cohort (those exist system-wide, but not
 among Bangalore sale/LIVE listings).
 
-## 4. Canonical Area distribution (residential cohort, top 15 of ~70+ areas)
+## 4. Canonical Area distribution (residential cohort, top 15 of 312 distinct areas)
 
 | Area | Count |
 |---|---|
@@ -148,6 +148,18 @@ price, INR, derived from `price_paise`):
 
 This is **advertised/listing price**, not verified completed transaction
 price — see `governance/data-card-v1.md`.
+
+In the resulting 1,735-row processed dataset (`ps-dataset-20260930-v001-processed`),
+property types are distributed as `apartment`: 1,587 (91.5%), `villa`: 76 (4.4%),
+and `house`: 72 (4.1%), across 312 distinct canonical Areas. Normalised
+`built_area_sqft` (0% missing) spans:
+
+| Statistic | Value (sqft) |
+|---|---|
+| Min | 106.0 |
+| Median | 1,272.0 |
+| Mean | 1,548.3 |
+| Max | 17,157.7 |
 
 ## 7. Provenance / representativeness caveat (load-bearing)
 
